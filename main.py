@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, APIRouter
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from contextlib import asynccontextmanager
@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Optional
 from cryptography.fernet import Fernet, InvalidToken
+import stripe
 import asyncio
 import hashlib
 import hmac
@@ -1299,3 +1300,61 @@ def update_account_details(req: UpdateAccountRequest):
             conn.close()
         print(f"Update Account Error: {e}")
         raise HTTPException(status_code=500, detail="Could not update account details.")
+
+
+router = APIRouter()
+stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
+
+
+class CheckoutRequest(BaseModel):
+    cap_code: str
+    vehicle_name: str
+    email: str = ""
+    amount_gbp: float
+    customer_type: str = "Personal"
+    term: int | None = None
+    mileage: int | None = None
+    initial_months: int | None = None
+
+
+@router.post("/api/create-checkout-session")
+def create_checkout_session(data: CheckoutRequest):
+    if data.amount_gbp <= 0:
+        raise HTTPException(status_code=400, detail="Amount must be greater than £0.00")
+
+    try:
+        session = stripe.checkout.Session.create(
+            mode="payment",
+            customer_email=data.email or None,
+            line_items=[
+                {
+                    "price_data": {
+                        "currency": "gbp",
+                        "product_data": {
+                            "name": f"Initial Rental — {data.vehicle_name}",
+                            "description": (
+                                f"CAP: {data.cap_code} | {data.customer_type}"
+                                + (f" | {data.initial_months}m initial" if data.initial_months else "")
+                                + (f" | {data.term}m term" if data.term else "")
+                                + (f" | {data.mileage:,} mi/yr" if data.mileage else "")
+                            ),
+                        },
+                        "unit_amount": int(round(data.amount_gbp * 100)),
+                    },
+                    "quantity": 1,
+                }
+            ],
+            metadata={
+                "cap_code": data.cap_code,
+                "vehicle_name": data.vehicle_name,
+                "customer_type": data.customer_type,
+                "term": str(data.term or ""),
+                "mileage": str(data.mileage or ""),
+                "initial_months": str(data.initial_months or ""),
+            },
+            success_url="https://leasio.co.uk/order?payment=success",
+            cancel_url="https://leasio.co.uk/order?payment=cancelled",
+        )
+        return {"checkout_url": session.url}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
