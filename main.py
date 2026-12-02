@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, APIRouter
+from fastapi import FastAPI, HTTPException, APIRouter, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from contextlib import asynccontextmanager
@@ -1320,7 +1320,39 @@ class CheckoutRequest(BaseModel):
 def create_checkout_session(data: CheckoutRequest):
     if not stripe.api_key:
         raise HTTPException(status_code=500, detail="STRIPE_SECRET_KEY is not configured")
-    if data.amount_gbp <= 0:
+
+    verified_amount = data.amount_gbp
+
+    # Recalculate exact initial rental from Azure SQL when quote parameters are supplied
+    if data.cap_code and data.term and data.mileage and data.initial_months:
+        conn = None
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT dbo.RentalWithFees(%s, %s, %s, %s)",
+                (data.cap_code.strip(), int(data.term), int(data.mileage), int(data.initial_months)),
+            )
+            row = cursor.fetchone()
+            conn.close()
+            conn = None
+
+            if not row or row[0] is None:
+                raise HTTPException(status_code=400, detail="Could not verify vehicle pricing.")
+
+            # dbo.RentalWithFees returns inc-VAT Personal price; divide by 1.2 for Business (+VAT)
+            monthly_inc_vat = float(row[0])
+            is_business = data.customer_type.strip().lower() == "business"
+            monthly_rate = (monthly_inc_vat / 1.2) if is_business else monthly_inc_vat
+            verified_amount = round(monthly_rate * int(data.initial_months), 2)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if conn:
+                conn.close()
+            raise HTTPException(status_code=500, detail=f"Price verification failed: {exc}")
+
+    if verified_amount <= 0:
         raise HTTPException(status_code=400, detail="Amount must be greater than £0.00")
 
     try:
@@ -1340,7 +1372,7 @@ def create_checkout_session(data: CheckoutRequest):
                                 + (f" | {data.mileage:,} mi/yr" if data.mileage else "")
                             ),
                         },
-                        "unit_amount": int(round(data.amount_gbp * 100)),
+                        "unit_amount": int(round(verified_amount * 100)),
                     },
                     "quantity": 1,
                 }
@@ -1359,3 +1391,83 @@ def create_checkout_session(data: CheckoutRequest):
         return {"checkout_url": session.url}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+@app.post("/api/stripe-webhook")
+async def stripe_webhook(request: Request):
+    webhook_secret = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
+    payload = await request.body()
+    sig_header = request.headers.get("stripe-signature", "")
+
+    if not webhook_secret:
+        raise HTTPException(status_code=500, detail="STRIPE_WEBHOOK_SECRET is not configured")
+
+    try:
+        event = stripe.Webhook.construct_event(payload, sig_header, webhook_secret)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid webhook signature: {exc}")
+
+    if event["type"] == "checkout.session.completed":
+        session = event["data"]["object"]
+        metadata = session.get("metadata") or {}
+        order_number = (metadata.get("order_number") or "").strip()
+        session_id = session.get("id", "")
+        customer_email = (
+            session.get("customer_details", {}).get("email")
+            or session.get("customer_email")
+            or metadata.get("email")
+            or ""
+        ).strip()
+
+        conn = None
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+
+            if order_number:
+                cursor.execute(
+                    """
+                    UPDATE dbo.Orders
+                    SET PaymentStatus = 'paid',
+                        StripeSessionId = %s,
+                        PaidAt = SYSDATETIME()
+                    WHERE OrderNumber = %s
+                    """,
+                    (session_id, order_number),
+                )
+            elif session_id:
+                cursor.execute(
+                    """
+                    UPDATE dbo.Orders
+                    SET PaymentStatus = 'paid',
+                        PaidAt = SYSDATETIME()
+                    WHERE StripeSessionId = %s
+                    """,
+                    (session_id,),
+                )
+
+            conn.commit()
+            conn.close()
+            conn = None
+
+            if customer_email:
+                sync_order_to_hubspot({
+                    "order_number": order_number or session_id,
+                    "cap_code": metadata.get("cap_code", ""),
+                    "vehicle_name": metadata.get("vehicle_name", ""),
+                    "customer_type": metadata.get("customer_type", "Personal"),
+                    "term": metadata.get("term") or "",
+                    "mileage": metadata.get("mileage") or "",
+                    "initial_months": metadata.get("initial_months") or "",
+                    "monthly_price_gbp": 0.0,
+                    "total_initial_gbp": round((session.get("amount_total") or 0) / 100, 2),
+                    "vat_status": "+VAT" if (metadata.get("customer_type", "").lower() == "business") else "inc VAT",
+                    "email": customer_email,
+                    "payment_status": "paid",
+                })
+        except Exception as exc:
+            if conn:
+                conn.close()
+            print(f"Stripe webhook DB/HubSpot error: {exc}")
+            raise HTTPException(status_code=500, detail="Webhook processing error")
+
+    return {"received": True}
