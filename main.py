@@ -1302,7 +1302,6 @@ def update_account_details(req: UpdateAccountRequest):
         raise HTTPException(status_code=500, detail="Could not update account details.")
 
 
-router = APIRouter()
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 
 
@@ -1317,8 +1316,10 @@ class CheckoutRequest(BaseModel):
     initial_months: int | None = None
 
 
-@router.post("/api/create-checkout-session")
+@app.post("/api/create-checkout-session")
 def create_checkout_session(data: CheckoutRequest):
+    if not stripe.api_key:
+        raise HTTPException(status_code=500, detail="STRIPE_SECRET_KEY is not configured")
     if data.amount_gbp <= 0:
         raise HTTPException(status_code=400, detail="Amount must be greater than £0.00")
 
