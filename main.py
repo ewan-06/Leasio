@@ -1301,19 +1301,122 @@ def update_account_details(req: UpdateAccountRequest):
         print(f"Update Account Error: {e}")
         raise HTTPException(status_code=500, detail="Could not update account details.")
 
+def sync_order_to_hubspot(payload: dict):
+    print("HubSpot order sync payload:", payload.get("order_number"))
+
+
+class OrderCreateRequest(BaseModel):
+    cap_code: str
+    vehicle_name: str
+    vehicle_type: str = "car"
+    customer_type: str = "Personal"
+    term: int | None = None
+    mileage: int | None = None
+    initial_months: int = 1
+    monthly_price_gbp: float
+    total_initial_gbp: float
+    vat_status: str = "inc VAT"
+    colour: str | None = "Standard"
+    maintenance: str | None = "Not included"
+    extras: str | None = "None selected"
+    first_name: str = ""
+    last_name: str = ""
+    email: str = ""
+    phone: str = ""
+    address: str = ""
+
+
+@app.post("/api/orders")
+def create_order(req: OrderCreateRequest):
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute(
+            """
+            INSERT INTO dbo.Orders (
+                CAP_Code,
+                VehicleName,
+                VehicleType,
+                CustomerType,
+                LeaseTerm,
+                AnnualMileage,
+                InitialMonths,
+                MonthlyPriceGBP,
+                TotalInitialGBP,
+                VatStatus,
+                Colour,
+                Maintenance,
+                Extras,
+                FirstName,
+                LastName,
+                EmailEncrypted,
+                PhoneEncrypted,
+                AddressEncrypted,
+                PaymentStatus
+            )
+            OUTPUT INSERTED.OrderID, INSERTED.OrderNumber
+            VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                CONVERT(VARBINARY(MAX), %s),
+                CONVERT(VARBINARY(MAX), %s),
+                CONVERT(VARBINARY(MAX), %s),
+                'pending_payment'
+            )
+            """,
+            (
+                req.cap_code.strip(),
+                req.vehicle_name.strip() or "Selected Vehicle",
+                (req.vehicle_type or "car").strip()[:20],
+                (req.customer_type or "Personal").strip()[:20],
+                req.term,
+                req.mileage,
+                int(req.initial_months or 1),
+                float(req.monthly_price_gbp or 0),
+                float(req.total_initial_gbp or 0),
+                (req.vat_status or "inc VAT").strip()[:20],
+                req.colour,
+                req.maintenance,
+                req.extras,
+                (req.first_name or "").strip()[:100] or "Guest",
+                (req.last_name or "").strip()[:100] or "Customer",
+                encrypt_pii(req.email),
+                encrypt_pii(req.phone),
+                encrypt_pii(req.address),
+            ),
+        )
+
+        row = cursor.fetchone()
+        conn.commit()
+        conn.close()
+        conn = None
+
+        return {
+            "success": True,
+            "order_id": row[0] if row else None,
+            "order_number": row[1] if row else None,
+        }
+    except Exception as e:
+        if conn:
+            conn.close()
+        print(f"Create Order Error: {e}")
+        raise HTTPException(status_code=500, detail=f"Could not create order: {str(e)}")
 
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 
 
 class CheckoutRequest(BaseModel):
+    order_number: str = ""
     cap_code: str
     vehicle_name: str
     email: str = ""
-    amount_gbp: float
+    amount_gbp: float = 350.0
     customer_type: str = "Personal"
     term: int | None = None
     mileage: int | None = None
     initial_months: int | None = None
+    monthly_price_gbp: float | None = None
 
 
 @app.post("/api/create-checkout-session")
@@ -1321,9 +1424,10 @@ def create_checkout_session(data: CheckoutRequest):
     if not stripe.api_key:
         raise HTTPException(status_code=500, detail="STRIPE_SECRET_KEY is not configured")
 
-    verified_amount = data.amount_gbp
+    FIXED_FEE_GBP = 350.00
+    monthly_rate = data.monthly_price_gbp
+    quoted_initial_rental = None
 
-    # Recalculate exact initial rental from Azure SQL when quote parameters are supplied
     if data.cap_code and data.term and data.mileage and data.initial_months:
         conn = None
         try:
@@ -1337,23 +1441,15 @@ def create_checkout_session(data: CheckoutRequest):
             conn.close()
             conn = None
 
-            if not row or row[0] is None:
-                raise HTTPException(status_code=400, detail="Could not verify vehicle pricing.")
-
-            # dbo.RentalWithFees returns inc-VAT Personal price; divide by 1.2 for Business (+VAT)
-            monthly_inc_vat = float(row[0])
-            is_business = data.customer_type.strip().lower() == "business"
-            monthly_rate = (monthly_inc_vat / 1.2) if is_business else monthly_inc_vat
-            verified_amount = round(monthly_rate * int(data.initial_months), 2)
-        except HTTPException:
-            raise
+            if row and row[0] is not None:
+                monthly_inc_vat = float(row[0])
+                is_business = data.customer_type.strip().lower() == "business"
+                monthly_rate = round((monthly_inc_vat / 1.2) if is_business else monthly_inc_vat, 2)
+                quoted_initial_rental = round(monthly_rate * int(data.initial_months), 2)
         except Exception as exc:
             if conn:
                 conn.close()
-            raise HTTPException(status_code=500, detail=f"Price verification failed: {exc}")
-
-    if verified_amount <= 0:
-        raise HTTPException(status_code=400, detail="Amount must be greater than £0.00")
+            print(f"Quote lookup warning during checkout: {exc}")
 
     try:
         session = stripe.checkout.Session.create(
@@ -1364,7 +1460,7 @@ def create_checkout_session(data: CheckoutRequest):
                     "price_data": {
                         "currency": "gbp",
                         "product_data": {
-                            "name": f"Initial Rental — {data.vehicle_name}",
+                            "name": f"Order Fee (£350) — {data.vehicle_name}",
                             "description": (
                                 f"CAP: {data.cap_code} | {data.customer_type}"
                                 + (f" | {data.initial_months}m initial" if data.initial_months else "")
@@ -1372,18 +1468,21 @@ def create_checkout_session(data: CheckoutRequest):
                                 + (f" | {data.mileage:,} mi/yr" if data.mileage else "")
                             ),
                         },
-                        "unit_amount": int(round(verified_amount * 100)),
+                        "unit_amount": int(round(FIXED_FEE_GBP * 100)),
                     },
                     "quantity": 1,
                 }
             ],
             metadata={
+                "order_number": (data.order_number or "").strip(),
                 "cap_code": data.cap_code,
                 "vehicle_name": data.vehicle_name,
                 "customer_type": data.customer_type,
                 "term": str(data.term or ""),
                 "mileage": str(data.mileage or ""),
                 "initial_months": str(data.initial_months or ""),
+                "monthly_price_gbp": str(monthly_rate if monthly_rate is not None else ""),
+                "quoted_initial_rental_gbp": str(quoted_initial_rental if quoted_initial_rental is not None else ""),
             },
             success_url="https://leasio.co.uk/order?payment=success",
             cancel_url="https://leasio.co.uk/order?payment=cancelled",
@@ -1450,6 +1549,8 @@ async def stripe_webhook(request: Request):
             conn = None
 
             if customer_email:
+                quoted_initial_raw = metadata.get("quoted_initial_rental_gbp")
+                monthly_raw = metadata.get("monthly_price_gbp")
                 sync_order_to_hubspot({
                     "order_number": order_number or session_id,
                     "cap_code": metadata.get("cap_code", ""),
@@ -1458,8 +1559,10 @@ async def stripe_webhook(request: Request):
                     "term": metadata.get("term") or "",
                     "mileage": metadata.get("mileage") or "",
                     "initial_months": metadata.get("initial_months") or "",
-                    "monthly_price_gbp": 0.0,
-                    "total_initial_gbp": round((session.get("amount_total") or 0) / 100, 2),
+                    "monthly_price_gbp": float(monthly_raw) if monthly_raw else 0.0,
+                    "quoted_initial_rental_gbp": float(quoted_initial_raw) if quoted_initial_raw else 0.0,
+                    "charged_fee_gbp": round((session.get("amount_total") or 0) / 100, 2),
+                    "total_initial_gbp": float(quoted_initial_raw) if quoted_initial_raw else round((session.get("amount_total") or 0) / 100, 2),
                     "vat_status": "+VAT" if (metadata.get("customer_type", "").lower() == "business") else "inc VAT",
                     "email": customer_email,
                     "payment_status": "paid",
