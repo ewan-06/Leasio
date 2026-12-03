@@ -1596,3 +1596,88 @@ def create_order(req: OrderCreateRequest):
             conn.close()
         print(f"Create Order Error: {e}")
         raise HTTPException(status_code=500, detail=f"Could not create order: {str(e)}")
+
+@app.get("/api/get_orders")
+def get_orders(email: str):
+    target_email = normalize_email(email)
+    if not target_email:
+        return []
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute(
+            """
+            SELECT
+                OrderID,
+                OrderNumber,
+                CAP_Code,
+                VehicleName,
+                VehicleType,
+                CustomerType,
+                LeaseTerm,
+                AnnualMileage,
+                InitialMonths,
+                MonthlyPriceGBP,
+                TotalInitialGBP,
+                VatStatus,
+                Colour,
+                Maintenance,
+                Extras,
+                FirstName,
+                LastName,
+                EmailEncrypted,
+                PaymentStatus,
+                PaidAt
+            FROM dbo.Orders
+            ORDER BY OrderID DESC
+            """
+        )
+
+        rows = cursor.fetchall()
+        conn.close()
+        conn = None
+
+        orders = []
+        for r in rows:
+            row_email = normalize_email(decrypt_pii(r[17]))
+            if row_email != target_email:
+                continue
+
+            payment_status = (r[18] or "pending_payment").strip().lower()
+            # 0/6 when placed and unpaid, 1/6 when £350 processing fee is paid.
+            # Stages 2..6 will be connected later when details are sent to the finance provider.
+            progress_step = 1 if payment_status == "paid" else 0
+
+            orders.append({
+                "OrderID": r[0],
+                "OrderNumber": (r[1] or "").strip(),
+                "CAP_Code": (r[2] or "").strip(),
+                "VehicleName": r[3] or "Selected Vehicle",
+                "VehicleType": (r[4] or "car").strip(),
+                "CustomerType": (r[5] or "Personal").strip(),
+                "LeaseTerm": r[6],
+                "AnnualMileage": r[7],
+                "InitialMonths": r[8],
+                "MonthlyPriceGBP": float(r[9]) if r[9] is not None else 0.0,
+                "TotalInitialGBP": float(r[10]) if r[10] is not None else 0.0,
+                "VatStatus": (r[11] or "inc VAT").strip(),
+                "Colour": r[12] or "Standard",
+                "Maintenance": r[13] or "Not included",
+                "Extras": r[14] or "None selected",
+                "FirstName": r[15] or "",
+                "LastName": r[16] or "",
+                "PaymentStatus": payment_status,
+                "PaidAt": r[19].isoformat() if r[19] else None,
+                "ProgressStep": progress_step,
+                "TotalSteps": 6,
+            })
+
+        return orders
+    except Exception as e:
+        if conn:
+            conn.close()
+        print(f"Get Orders Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
