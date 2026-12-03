@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, APIRouter, Request
+from fastapi import FastAPI, HTTPException, APIRouter, Request, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from contextlib import asynccontextmanager
@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Optional
 from cryptography.fernet import Fernet, InvalidToken
+from fastapi.responses import Response
+import base64
 import stripe
 import asyncio
 import hashlib
@@ -1680,4 +1682,228 @@ def get_orders(email: str):
         if conn:
             conn.close()
         print(f"Get Orders Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+MAX_DOC_BYTES = 10 * 1024 * 1024  # 10 MB limit
+ALLOWED_DOC_TYPES = {
+    "application/pdf",
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+}
+
+
+def ensure_payment_receipt_for_order(cursor, email_norm: str, order_number: str, vehicle_name: str, paid_at_str: str):
+    """Creates a downloadable £350 processing fee receipt record once if not already present."""
+    cursor.execute(
+        """
+        SELECT COUNT(1)
+        FROM dbo.CustomerDocuments
+        WHERE CustomerEmail = %s AND OrderNumber = %s AND Category = 'receipt'
+        """,
+        (email_norm, order_number),
+    )
+    existing_count = cursor.fetchone()[0]
+    if existing_count and existing_count > 0:
+        return
+
+    receipt_text = (
+        "LEASIO — ORDER PROCESSING FEE RECEIPT\n"
+        "====================================\n"
+        f"Order Reference : {order_number}\n"
+        f"Customer Email  : {email_norm}\n"
+        f"Vehicle         : {vehicle_name}\n"
+        f"Description     : Order Processing Fee\n"
+        f"Amount Paid     : GBP 350.00\n"
+        f"Payment Status  : PAID\n"
+        f"Paid Timestamp  : {paid_at_str or 'Recorded'}\n"
+    ).encode("utf-8")
+
+    cursor.execute(
+        """
+        INSERT INTO dbo.CustomerDocuments (
+            CustomerEmail, OrderNumber, Category, DocumentType, FileName, ContentType, FileData
+        )
+        VALUES (%s, %s, 'receipt', 'Payment Receipt (£350)', %s, 'text/plain; charset=utf-8', %s)
+        """,
+        (
+            email_norm,
+            order_number,
+            f"Leasio-Receipt-{order_number}.txt",
+            pymssql.Binary(receipt_text),
+        ),
+    )
+
+
+@app.post("/api/upload_document")
+async def upload_document(
+    email: str = Form(...),
+    doc_type: str = Form("Finance Proof"),
+    order_number: str = Form(""),
+    file: UploadFile = File(...),
+):
+    email_norm = normalize_email(email)
+    if not email_norm:
+        raise HTTPException(status_code=400, detail="Customer email is required.")
+
+    content_type = (file.content_type or "application/octet-stream").lower()
+    if content_type not in ALLOWED_DOC_TYPES:
+        raise HTTPException(status_code=400, detail="Unsupported file type. Please upload PDF, JPG, PNG, or WEBP.")
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(raw_bytes) > MAX_DOC_BYTES:
+        raise HTTPException(status_code=400, detail="File exceeds the 10 MB size limit.")
+
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", (file.filename or "document").strip())[:240] or "document"
+    clean_order = (order_number or "").strip()[:25] or None
+    clean_type = (doc_type or "Finance Proof").strip()[:100]
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO dbo.CustomerDocuments (
+                CustomerEmail, OrderNumber, Category, DocumentType, FileName, ContentType, FileData
+            )
+            OUTPUT INSERTED.DocumentID, INSERTED.UploadedAt
+            VALUES (%s, %s, 'finance_proof', %s, %s, %s, %s)
+            """,
+            (
+                email_norm,
+                clean_order,
+                clean_type,
+                safe_name,
+                content_type,
+                pymssql.Binary(raw_bytes),
+            ),
+        )
+        inserted = cursor.fetchone()
+        conn.commit()
+        conn.close()
+        conn = None
+
+        return {
+            "success": True,
+            "document_id": inserted[0] if inserted else None,
+            "file_name": safe_name,
+            "uploaded_at": inserted[1].isoformat() if inserted and inserted[1] else None,
+        }
+    except Exception as e:
+        if conn:
+            conn.close()
+        print(f"Upload Document Error: {e}")
+        raise HTTPException(status_code=500, detail=f"Could not upload document: {str(e)}")
+
+
+@app.get("/api/get_documents")
+def get_documents(email: str):
+    email_norm = normalize_email(email)
+    if not email_norm:
+        return []
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        # Auto-generate a receipt row for any paid order belonging to this customer
+        cursor.execute(
+            """
+            SELECT OrderNumber, VehicleName, EmailEncrypted, PaidAt
+            FROM dbo.Orders
+            WHERE LOWER(LTRIM(RTRIM(PaymentStatus))) = 'paid'
+            """
+        )
+        paid_rows = cursor.fetchall()
+        for pr in paid_rows:
+            if normalize_email(decrypt_pii(pr[2])) == email_norm and pr[0]:
+                paid_str = pr[3].isoformat() if pr[3] else ""
+                ensure_payment_receipt_for_order(cursor, email_norm, pr[0].strip(), pr[1] or "Lease Vehicle", paid_str)
+        conn.commit()
+
+        cursor.execute(
+            """
+            SELECT
+                DocumentID,
+                OrderNumber,
+                Category,
+                DocumentType,
+                FileName,
+                ContentType,
+                DATALENGTH(FileData) AS FileSizeBytes,
+                UploadedAt
+            FROM dbo.CustomerDocuments
+            WHERE CustomerEmail = %s
+            ORDER BY UploadedAt DESC, DocumentID DESC
+            """,
+            (email_norm,),
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        conn = None
+
+        return [
+            {
+                "DocumentID": r[0],
+                "OrderNumber": (r[1] or "").strip(),
+                "Category": (r[2] or "finance_proof").strip(),
+                "DocumentType": r[3] or "Document",
+                "FileName": r[4] or "document",
+                "ContentType": r[5] or "application/octet-stream",
+                "FileSizeBytes": int(r[6] or 0),
+                "UploadedAt": r[7].isoformat() if r[7] else None,
+            }
+            for r in rows
+        ]
+    except Exception as e:
+        if conn:
+            conn.close()
+        print(f"Get Documents Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/download_document/{doc_id}")
+def download_document(doc_id: int, email: str):
+    email_norm = normalize_email(email)
+    if not email_norm:
+        raise HTTPException(status_code=400, detail="Email is required.")
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT FileName, ContentType, FileData
+            FROM dbo.CustomerDocuments
+            WHERE DocumentID = %s AND CustomerEmail = %s
+            """,
+            (int(doc_id), email_norm),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        conn = None
+
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found.")
+
+        file_name = row[0] or "document"
+        content_type = row[1] or "application/octet-stream"
+        file_bytes = bytes(row[2]) if row[2] is not None else b""
+
+        return Response(
+            content=file_bytes,
+            media_type=content_type,
+            headers={"Content-Disposition": f'attachment; filename="{file_name}"'},
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        if conn:
+            conn.close()
+        print(f"Download Document Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
