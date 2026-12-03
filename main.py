@@ -1403,6 +1403,108 @@ def create_order(req: OrderCreateRequest):
         print(f"Create Order Error: {e}")
         raise HTTPException(status_code=500, detail=f"Could not create order: {str(e)}")
 
+def sync_order_to_hubspot(payload: dict):
+    print("HubSpot order sync payload:", payload.get("order_number"))
+
+
+class OrderCreateRequest(BaseModel):
+    cap_code: str
+    vehicle_name: str
+    vehicle_type: str = "car"
+    customer_type: str = "Personal"
+    term: int | None = None
+    mileage: int | None = None
+    initial_months: int = 1
+    monthly_price_gbp: float
+    total_initial_gbp: float
+    vat_status: str = "inc VAT"
+    colour: str | None = "Standard"
+    maintenance: str | None = "Not included"
+    extras: str | None = "None selected"
+    first_name: str = ""
+    last_name: str = ""
+    email: str = ""
+    phone: str = ""
+    address: str = ""
+
+
+@app.post("/api/orders")
+def create_order(req: OrderCreateRequest):
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute(
+            """
+            INSERT INTO dbo.Orders (
+                CAP_Code,
+                VehicleName,
+                VehicleType,
+                CustomerType,
+                LeaseTerm,
+                AnnualMileage,
+                InitialMonths,
+                MonthlyPriceGBP,
+                TotalInitialGBP,
+                VatStatus,
+                Colour,
+                Maintenance,
+                Extras,
+                FirstName,
+                LastName,
+                EmailEncrypted,
+                PhoneEncrypted,
+                AddressEncrypted,
+                PaymentStatus
+            )
+            OUTPUT INSERTED.OrderID, INSERTED.OrderNumber
+            VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                CONVERT(VARBINARY(MAX), %s),
+                CONVERT(VARBINARY(MAX), %s),
+                CONVERT(VARBINARY(MAX), %s),
+                'pending_payment'
+            )
+            """,
+            (
+                req.cap_code.strip(),
+                req.vehicle_name.strip() or "Selected Vehicle",
+                (req.vehicle_type or "car").strip()[:20],
+                (req.customer_type or "Personal").strip()[:20],
+                req.term,
+                req.mileage,
+                int(req.initial_months or 1),
+                float(req.monthly_price_gbp or 0),
+                float(req.total_initial_gbp or 0),
+                (req.vat_status or "inc VAT").strip()[:20],
+                req.colour,
+                req.maintenance,
+                req.extras,
+                (req.first_name or "").strip()[:100] or "Guest",
+                (req.last_name or "").strip()[:100] or "Customer",
+                encrypt_pii(req.email),
+                encrypt_pii(req.phone),
+                encrypt_pii(req.address),
+            ),
+        )
+
+        row = cursor.fetchone()
+        conn.commit()
+        conn.close()
+        conn = None
+
+        return {
+            "success": True,
+            "order_id": row[0] if row else None,
+            "order_number": row[1] if row else None,
+        }
+    except Exception as e:
+        if conn:
+            conn.close()
+        print(f"Create Order Error: {e}")
+        raise HTTPException(status_code=500, detail=f"Could not create order: {str(e)}")
+
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 
 
