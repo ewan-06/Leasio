@@ -1576,3 +1576,100 @@ async def stripe_webhook(request: Request):
             raise HTTPException(status_code=500, detail="Webhook processing error")
 
     return {"received": True}
+
+def generate_order_number() -> str:
+    # Generates a random 9-digit number (1,000,000,000 to 9,999,999,999)
+    return f"ORD-{secrets.randbelow(9_000_000_000) + 1_000_000_000}"
+
+
+@app.post("/api/orders")
+def create_order(req: OrderCreateRequest):
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        row = None
+        for _ in range(5):
+            order_number = generate_order_number()
+            try:
+                cursor.execute(
+                    """
+                    INSERT INTO dbo.Orders (
+                        OrderNumber,
+                        CAP_Code,
+                        VehicleName,
+                        VehicleType,
+                        CustomerType,
+                        LeaseTerm,
+                        AnnualMileage,
+                        InitialMonths,
+                        MonthlyPriceGBP,
+                        TotalInitialGBP,
+                        VatStatus,
+                        Colour,
+                        Maintenance,
+                        Extras,
+                        FirstName,
+                        LastName,
+                        EmailEncrypted,
+                        PhoneEncrypted,
+                        AddressEncrypted,
+                        PaymentStatus
+                    )
+                    OUTPUT INSERTED.OrderID, INSERTED.OrderNumber
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        CONVERT(VARBINARY(MAX), %s),
+                        CONVERT(VARBINARY(MAX), %s),
+                        CONVERT(VARBINARY(MAX), %s),
+                        'pending_payment'
+                    )
+                    """,
+                    (
+                        order_number,
+                        req.cap_code.strip(),
+                        req.vehicle_name.strip() or "Selected Vehicle",
+                        (req.vehicle_type or "car").strip()[:20],
+                        (req.customer_type or "Personal").strip()[:20],
+                        req.term,
+                        req.mileage,
+                        int(req.initial_months or 1),
+                        float(req.monthly_price_gbp or 0),
+                        float(req.total_initial_gbp or 0),
+                        (req.vat_status or "inc VAT").strip()[:20],
+                        req.colour,
+                        req.maintenance,
+                        req.extras,
+                        (req.first_name or "").strip()[:100] or "Guest",
+                        (req.last_name or "").strip()[:100] or "Customer",
+                        encrypt_pii(req.email),
+                        encrypt_pii(req.phone),
+                        encrypt_pii(req.address),
+                    ),
+                )
+                row = cursor.fetchone()
+                conn.commit()
+                break
+            except pymssql.IntegrityError:
+                conn.rollback()
+                continue
+
+        conn.close()
+        conn = None
+
+        if not row:
+            raise HTTPException(status_code=500, detail="Could not generate a unique order number.")
+
+        return {
+            "success": True,
+            "order_id": row[0],
+            "order_number": row[1],
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        if conn:
+            conn.close()
+        print(f"Create Order Error: {e}")
+        raise HTTPException(status_code=500, detail=f"Could not create order: {str(e)}")
