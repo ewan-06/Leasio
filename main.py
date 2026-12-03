@@ -1506,12 +1506,14 @@ async def stripe_webhook(request: Request):
         raise HTTPException(status_code=400, detail=f"Invalid webhook signature: {exc}")
 
     if event["type"] == "checkout.session.completed":
-        session = event["data"]["object"]
+        raw_session = event["data"]["object"]
+        session = raw_session.to_dict() if hasattr(raw_session, "to_dict") else dict(raw_session)
         metadata = session.get("metadata") or {}
         order_number = (metadata.get("order_number") or "").strip()
         session_id = session.get("id", "")
+        customer_details = session.get("customer_details") or {}
         customer_email = (
-            session.get("customer_details", {}).get("email")
+            customer_details.get("email")
             or session.get("customer_email")
             or metadata.get("email")
             or ""
