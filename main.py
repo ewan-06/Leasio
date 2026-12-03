@@ -1403,30 +1403,6 @@ def create_order(req: OrderCreateRequest):
         print(f"Create Order Error: {e}")
         raise HTTPException(status_code=500, detail=f"Could not create order: {str(e)}")
 
-def sync_order_to_hubspot(payload: dict):
-    print("HubSpot order sync payload:", payload.get("order_number"))
-
-
-class OrderCreateRequest(BaseModel):
-    cap_code: str
-    vehicle_name: str
-    vehicle_type: str = "car"
-    customer_type: str = "Personal"
-    term: int | None = None
-    mileage: int | None = None
-    initial_months: int = 1
-    monthly_price_gbp: float
-    total_initial_gbp: float
-    vat_status: str = "inc VAT"
-    colour: str | None = "Standard"
-    maintenance: str | None = "Not included"
-    extras: str | None = "None selected"
-    first_name: str = ""
-    last_name: str = ""
-    email: str = ""
-    phone: str = ""
-    address: str = ""
-
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 
 
