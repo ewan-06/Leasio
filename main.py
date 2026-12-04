@@ -596,7 +596,6 @@ async def get_makes(vehicle_type: str = "car"):
 class RegisterRequest(BaseModel):
     first_name: str
     last_name: str
-    date_of_birth: str
     email: str
     phone: str
     address: str
@@ -636,11 +635,11 @@ def register_customer(request: RegisterRequest):
         cursor.execute(
             """
             INSERT INTO dbo.Customers (
-                FirstName, LastName, DateOfBirth,
+                FirstName, LastName,
                 EmailEncrypted, PhoneEncrypted, AddressEncrypted, PasswordHash
             )
             VALUES (
-                %s, %s, %s,
+                %s, %s,
                 CONVERT(VARBINARY(MAX), %s),
                 CONVERT(VARBINARY(MAX), %s),
                 CONVERT(VARBINARY(MAX), %s),
@@ -650,7 +649,6 @@ def register_customer(request: RegisterRequest):
             (
                 request.first_name.strip(),
                 request.last_name.strip(),
-                str(request.date_of_birth),
                 enc_email,
                 enc_phone,
                 enc_address,
