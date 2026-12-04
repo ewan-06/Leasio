@@ -19,6 +19,7 @@ import pymssql
 import bcrypt
 import requests
 import re
+import json
 
 EMAIL_API_KEY = os.getenv("EMAIL_API_KEY", "")
 NOREPLY_FROM = os.getenv("NOREPLY_FROM_EMAIL", "Leasio <noreply@leasio.co.uk>")
@@ -1784,6 +1785,26 @@ async def upload_document(
         inserted = cursor.fetchone()
         conn.commit()
         conn.close()
+        hubspot_result = {"synced": False}
+        try:
+            hubspot_result = sync_document_to_hubspot(
+                email_norm=email_norm,
+                order_number=clean_order,
+                doc_type=clean_type,
+                file_name=safe_name,
+                content_type=content_type,
+                file_bytes=raw_bytes,
+            )
+        except Exception as hs_exc:
+            print(f"HubSpot Document Sync Error: {hs_exc}")
+
+        return {
+            "success": True,
+            "document_id": inserted[0] if inserted else None,
+            "file_name": safe_name,
+            "uploaded_at": inserted[1].isoformat() if inserted and inserted[1] else None,
+            "hubspot": hubspot_result,
+        }
         conn = None
 
         return {
@@ -2063,3 +2084,167 @@ def delete_document(req: DeleteDocumentRequest):
             conn.close()
         print(f"Delete Document Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+import json
+import requests
+
+HUBSPOT_ACCESS_TOKEN = os.getenv("HUBSPOT_ACCESS_TOKEN", "").strip()
+HUBSPOT_DEAL_ORDER_PROPERTY = os.getenv("HUBSPOT_DEAL_ORDER_PROPERTY", "").strip()
+
+
+def _hs_headers() -> dict:
+    return {
+        "Authorization": f"Bearer {HUBSPOT_ACCESS_TOKEN}",
+    }
+
+
+def _find_hubspot_contact_id(email_norm: str) -> str | None:
+    if not HUBSPOT_ACCESS_TOKEN or not email_norm:
+        return None
+    resp = requests.post(
+        "https://api.hubapi.com/crm/v3/objects/contacts/search",
+        headers={**_hs_headers(), "Content-Type": "application/json"},
+        json={
+            "filterGroups": [
+                {
+                    "filters": [
+                        {
+                            "propertyName": "email",
+                            "operator": "EQ",
+                            "value": email_norm,
+                        }
+                    ]
+                }
+            ],
+            "limit": 1,
+        },
+        timeout=15,
+    )
+    if not resp.ok:
+        print(f"HubSpot contact lookup failed ({resp.status_code}): {resp.text}")
+        return None
+    results = (resp.json() or {}).get("results") or []
+    return str(results[0]["id"]) if results else None
+
+
+def _find_hubspot_deal_id(order_number: str) -> str | None:
+    if not HUBSPOT_ACCESS_TOKEN or not order_number or not HUBSPOT_DEAL_ORDER_PROPERTY:
+        return None
+    resp = requests.post(
+        "https://api.hubapi.com/crm/v3/objects/deals/search",
+        headers={**_hs_headers(), "Content-Type": "application/json"},
+        json={
+            "filterGroups": [
+                {
+                    "filters": [
+                        {
+                            "propertyName": HUBSPOT_DEAL_ORDER_PROPERTY,
+                            "operator": "EQ",
+                            "value": order_number.strip(),
+                        }
+                    ]
+                }
+            ],
+            "limit": 1,
+        },
+        timeout=15,
+    )
+    if not resp.ok:
+        return None
+    results = (resp.json() or {}).get("results") or []
+    return str(results[0]["id"]) if results else None
+
+
+def sync_document_to_hubspot(
+    *,
+    email_norm: str,
+    order_number: str | None,
+    doc_type: str,
+    file_name: str,
+    content_type: str,
+    file_bytes: bytes,
+) -> dict:
+    """Uploads a customer document to HubSpot Files and attaches a Note to the Contact (and Deal if matched)."""
+    if not HUBSPOT_ACCESS_TOKEN:
+        return {"synced": False, "reason": "HUBSPOT_ACCESS_TOKEN not configured"}
+
+    # 1. Upload file to HubSpot Files tool (PRIVATE so PII/KYC docs aren't publicly indexed)
+    options = {
+        "access": "PRIVATE",
+        "overwrite": False,
+        "duplicateValidationStrategy": "NONE",
+        "duplicateValidationScope": "ENTIRE_PORTAL",
+    }
+    upload_resp = requests.post(
+        "https://api.hubapi.com/files/v3/files",
+        headers=_hs_headers(),
+        files={"file": (file_name, file_bytes, content_type)},
+        data={
+            "options": json.dumps(options),
+            "folderPath": "leasio-finance-proofs",
+        },
+        timeout=30,
+    )
+    if not upload_resp.ok:
+        raise RuntimeError(f"HubSpot file upload failed ({upload_resp.status_code}): {upload_resp.text}")
+
+    file_data = upload_resp.json() or {}
+    hs_file_id = str(file_data.get("id") or "")
+    hs_file_url = file_data.get("url") or ""
+
+    # 2. Create a Note on HubSpot so finance/sales staff immediately see the upload on the customer timeline
+    note_lines = [
+        f"Customer Document Uploaded: {doc_type}",
+        f"File Name: {file_name}",
+        f"Customer Email: {email_norm}",
+    ]
+    if order_number:
+        note_lines.append(f"Related Order: {order_number}")
+    if hs_file_url:
+        note_lines.append(f"HubSpot File URL: {hs_file_url}")
+    if hs_file_id:
+        note_lines.append(f"HubSpot File ID: {hs_file_id}")
+
+    associations = []
+    contact_id = _find_hubspot_contact_id(email_norm)
+    if contact_id:
+        # HubSpot default association type 202 = Note to Contact
+        associations.append({
+            "to": {"id": contact_id},
+            "types": [{"associationCategory": "HUBSPOT_DEFINED", "associationTypeId": 202}],
+        })
+
+    deal_id = _find_hubspot_deal_id(order_number or "")
+    if deal_id:
+        # HubSpot default association type 214 = Note to Deal
+        associations.append({
+            "to": {"id": deal_id},
+            "types": [{"associationCategory": "HUBSPOT_DEFINED", "associationTypeId": 214}],
+        })
+
+    note_payload = {
+        "properties": {
+            "hs_timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "hs_note_body": "<br>".join(note_lines),
+        }
+    }
+    if associations:
+        note_payload["associations"] = associations
+
+    note_resp = requests.post(
+        "https://api.hubapi.com/crm/v3/objects/notes",
+        headers={**_hs_headers(), "Content-Type": "application/json"},
+        json=note_payload,
+        timeout=15,
+    )
+    if not note_resp.ok:
+        raise RuntimeError(f"HubSpot note creation failed ({note_resp.status_code}): {note_resp.text}")
+
+    note_id = str((note_resp.json() or {}).get("id") or "")
+    return {
+        "synced": True,
+        "hubspot_file_id": hs_file_id,
+        "hubspot_note_id": note_id,
+        "contact_associated": bool(contact_id),
+        "deal_associated": bool(deal_id),
+    }
