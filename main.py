@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, APIRouter, Request, File, Form, UploadFile
+from fastapi import FastAPI, HTTPException, APIRouter, Request, File, Form, UploadFile, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from contextlib import asynccontextmanager
@@ -1906,4 +1906,160 @@ def download_document(doc_id: int, email: str):
         if conn:
             conn.close()
         print(f"Download Document Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+class DeleteDocumentRequest(BaseModel):
+    email: str
+    document_id: int
+
+
+@app.get("/api/admin/documents")
+def admin_list_documents(email: str = Query(""), order_number: str = Query("")):
+    email_filter = normalize_email(email)
+    order_filter = (order_number or "").strip()
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        query = """
+            SELECT
+                DocumentID,
+                CustomerEmail,
+                OrderNumber,
+                Category,
+                DocumentType,
+                FileName,
+                ContentType,
+                DATALENGTH(FileData) AS FileSizeBytes,
+                UploadedAt
+            FROM dbo.CustomerDocuments
+            WHERE 1 = 1
+        """
+        params = []
+
+        if email_filter:
+            query += " AND LOWER(LTRIM(RTRIM(CustomerEmail))) = %s"
+            params.append(email_filter)
+
+        if order_filter:
+            query += " AND LTRIM(RTRIM(OrderNumber)) = %s"
+            params.append(order_filter)
+
+        query += " ORDER BY UploadedAt DESC, DocumentID DESC"
+
+        cursor.execute(query, tuple(params))
+        rows = cursor.fetchall()
+        conn.close()
+        conn = None
+
+        return [
+            {
+                "DocumentID": r[0],
+                "CustomerEmail": (r[1] or "").strip(),
+                "OrderNumber": (r[2] or "").strip(),
+                "Category": (r[3] or "").strip(),
+                "DocumentType": r[4] or "Document",
+                "FileName": r[5] or "document",
+                "ContentType": r[6] or "application/octet-stream",
+                "FileSizeBytes": int(r[7] or 0),
+                "UploadedAt": r[8].isoformat() if r[8] else None,
+            }
+            for r in rows
+        ]
+    except Exception as e:
+        if conn:
+            conn.close()
+        print(f"Admin List Documents Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/admin/download_document/{doc_id}")
+def admin_download_document(doc_id: int, inline: bool = Query(False)):
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT FileName, ContentType, FileData
+            FROM dbo.CustomerDocuments
+            WHERE DocumentID = %s
+            """,
+            (int(doc_id),),
+        )
+        row = cursor.fetchone()
+        conn.close()
+        conn = None
+
+        if not row:
+            raise HTTPException(status_code=404, detail="Document not found.")
+
+        file_name = row[0] or "document"
+        content_type = row[1] or "application/octet-stream"
+        file_bytes = bytes(row[2]) if row[2] is not None else b""
+        disposition = "inline" if inline else "attachment"
+
+        return Response(
+            content=file_bytes,
+            media_type=content_type,
+            headers={"Content-Disposition": f'{disposition}; filename="{file_name}"'},
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        if conn:
+            conn.close()
+        print(f"Admin Download Document Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/delete_document")
+def delete_document(req: DeleteDocumentRequest):
+    email_norm = normalize_email(req.email)
+    if not email_norm or not req.document_id:
+        raise HTTPException(status_code=400, detail="Email and document_id are required.")
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute(
+            """
+            SELECT Category
+            FROM dbo.CustomerDocuments
+            WHERE DocumentID = %s AND CustomerEmail = %s
+            """,
+            (int(req.document_id), email_norm),
+        )
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Document not found.")
+
+        category = (row[0] or "").strip().lower()
+        if category in {"receipt", "invoice"}:
+            conn.close()
+            raise HTTPException(status_code=400, detail="Payment receipts and invoices cannot be removed.")
+
+        cursor.execute(
+            """
+            DELETE FROM dbo.CustomerDocuments
+            WHERE DocumentID = %s AND CustomerEmail = %s
+            """,
+            (int(req.document_id), email_norm),
+        )
+        conn.commit()
+        conn.close()
+        conn = None
+
+        return {"success": True, "deleted_id": int(req.document_id)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        if conn:
+            conn.close()
+        print(f"Delete Document Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
