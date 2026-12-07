@@ -205,6 +205,15 @@ VEHICLE_CACHE = {
 CACHE_REFRESH_SECONDS = 900  # Refresh every 15 minutes
 
 
+def get_cached_vehicles(vehicle_type: str = "all"):
+    vt = (vehicle_type or "all").strip().lower()
+    if vt in ("van", "vans"):
+        return VEHICLE_CACHE.get("vans", [])
+    if vt in ("car", "cars"):
+        return VEHICLE_CACHE.get("car", [])
+    return VEHICLE_CACHE.get("car", []) + VEHICLE_CACHE.get("vans", [])
+
+
 def fetch_vehicles_from_azure():
     db_password = os.getenv("SQL_USER_PASSWORD", "")
     conn = pymssql.connect(
@@ -215,7 +224,7 @@ def fetch_vehicles_from_azure():
     )
     cursor = conn.cursor()
 
-    def load_for_type(rv_table):
+    def load_for_type(rv_table, v_type):
         cursor.execute(f"""
             SELECT
                 c.Manufacturer,
@@ -247,6 +256,7 @@ def fetch_vehicles_from_azure():
                 "Fuel": r[3] if r[3] else "Electric",
                 "CAP_Code": r[4],
                 "Monthly": monthly_val if monthly_val is not None else "POA",
+                "VehicleType": v_type,
                 "_monthly_num": monthly_val,
                 "_score": score_val,
                 "_size": (r[7] or "").strip().lower(),
@@ -254,8 +264,8 @@ def fetch_vehicles_from_azure():
             })
         return items
 
-    cars = load_for_type("dbo.Car_RVs")
-    vans = load_for_type("dbo.LCV_RVs")
+    cars = load_for_type("dbo.Car_RVs", "car")
+    vans = load_for_type("dbo.LCV_RVs", "vans")
     conn.close()
     return cars, vans
 
@@ -469,7 +479,7 @@ async def search_vehicles(
     make: str = "Any make",
     fuel: str = "Any fuel type",
     model: str = "",
-    vehicle_type: str = "car",
+    vehicle_type: str = "all",
     sort: str = "",
     max_price: float = 0,
     size: str = "",
@@ -477,8 +487,7 @@ async def search_vehicles(
     page: int = 1,
     limit: int = 24,
 ):
-    v_type = "vans" if vehicle_type.lower() == "vans" else "car"
-    results = VEHICLE_CACHE.get(v_type, [])
+    results = get_cached_vehicles(vehicle_type)
 
     if make and make != "Any make":
         m_low = make.strip().lower()
@@ -513,7 +522,7 @@ async def search_vehicles(
     total_count = len(results)
     offset = (page - 1) * limit
     page_items = [
-        {k: v[k] for k in ("Make", "Model", "CAP_Derivative", "Fuel", "CAP_Code", "Monthly")}
+        {k: v[k] for k in ("Make", "Model", "CAP_Derivative", "Fuel", "CAP_Code", "Monthly", "VehicleType")}
         for v in results[offset:offset + limit]
     ]
 
@@ -524,18 +533,16 @@ async def search_vehicles(
 
 
 @app.get("/api/get_models")
-async def get_models(make: str, vehicle_type: str = "car"):
-    v_type = "vans" if vehicle_type.lower() == "vans" else "car"
+async def get_models(make: str, vehicle_type: str = "all"):
     m_low = make.strip().lower()
-    items = VEHICLE_CACHE.get(v_type, [])
+    items = get_cached_vehicles(vehicle_type)
     models_list = sorted({v["Model"] for v in items if v["Model"] and v["Make"].lower() == m_low})
     return {"models": models_list}
 
 
 @app.get("/api/get_fuels")
-async def get_fuels(make: str = "", model: str = "", vehicle_type: str = "car"):
-    v_type = "vans" if vehicle_type.lower() == "vans" else "car"
-    items = VEHICLE_CACHE.get(v_type, [])
+async def get_fuels(make: str = "", model: str = "", vehicle_type: str = "all"):
+    items = get_cached_vehicles(vehicle_type)
     if make and make != "Any make":
         m_low = make.strip().lower()
         items = [v for v in items if v["Make"].lower() == m_low]
@@ -544,6 +551,13 @@ async def get_fuels(make: str = "", model: str = "", vehicle_type: str = "car"):
         items = [v for v in items if v["Model"].lower() == mod_low]
     fuels_list = sorted({v["Fuel"] for v in items if v["Fuel"]})
     return {"fuels": fuels_list}
+
+
+@app.get("/api/get_makes")
+async def get_makes(vehicle_type: str = "all"):
+    items = get_cached_vehicles(vehicle_type)
+    makes_list = sorted({v["Make"] for v in items if v["Make"]})
+    return {"makes": makes_list}
 
 
 @app.get("/api/vehicle")
