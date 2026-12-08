@@ -1339,6 +1339,7 @@ class OrderCreateRequest(BaseModel):
     email: str = ""
     phone: str = ""
     address: str = ""
+    current_step: int = 2
 
 
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
@@ -1553,7 +1554,8 @@ def create_order(req: OrderCreateRequest):
                         EmailEncrypted,
                         PhoneEncrypted,
                         AddressEncrypted,
-                        PaymentStatus
+                        PaymentStatus,
+                        CurrentStep
                     )
                     OUTPUT INSERTED.OrderID, INSERTED.OrderNumber
                     VALUES (
@@ -1561,7 +1563,8 @@ def create_order(req: OrderCreateRequest):
                         CONVERT(VARBINARY(MAX), %s),
                         CONVERT(VARBINARY(MAX), %s),
                         CONVERT(VARBINARY(MAX), %s),
-                        'pending_payment'
+                        'pending_payment',
+                        %s
                     )
                     """,
                     (
@@ -1612,6 +1615,65 @@ def create_order(req: OrderCreateRequest):
         print(f"Create Order Error: {e}")
         raise HTTPException(status_code=500, detail=f"Could not create order: {str(e)}")
 
+class OrderStepUpdateRequest(BaseModel):
+    order_number: str
+    email: str
+    current_step: int
+
+
+@app.post("/api/update_order_step")
+def update_order_step(req: OrderStepUpdateRequest):
+    order_num = (req.order_number or "").strip()
+    target_email = normalize_email(req.email)
+    next_step = max(2, min(4, int(req.current_step or 2)))
+
+    if not order_num:
+        raise HTTPException(status_code=400, detail="order_number is required.")
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT OrderID, EmailEncrypted, CurrentStep
+            FROM dbo.Orders
+            WHERE OrderNumber = %s
+            """,
+            (order_num,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Order not found.")
+
+        if target_email and normalize_email(decrypt_pii(row[1])) != target_email:
+            conn.close()
+            raise HTTPException(status_code=403, detail="Email does not match this order.")
+
+        existing_step = int(row[2]) if row[2] is not None else 2
+        final_step = max(existing_step, next_step)
+
+        cursor.execute(
+            """
+            UPDATE dbo.Orders
+            SET CurrentStep = %s
+            WHERE OrderID = %s
+            """,
+            (final_step, row[0]),
+        )
+        conn.commit()
+        conn.close()
+        conn = None
+        return {"success": True, "order_number": order_num, "current_step": final_step}
+    except HTTPException:
+        raise
+    except Exception as e:
+        if conn:
+            conn.close()
+        print(f"Update Order Step Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 @app.get("/api/get_orders")
 def get_orders(email: str):
     target_email = normalize_email(email)
@@ -1645,7 +1707,8 @@ def get_orders(email: str):
                 LastName,
                 EmailEncrypted,
                 PaymentStatus,
-                PaidAt
+                PaidAt,
+                CurrentStep
             FROM dbo.Orders
             ORDER BY OrderID DESC
             """
@@ -1686,6 +1749,7 @@ def get_orders(email: str):
                 "LastName": r[16] or "",
                 "PaymentStatus": payment_status,
                 "PaidAt": r[19].isoformat() if r[19] else None,
+                "CurrentStep": int(r[20]) if r[20] is not None else 4,
                 "ProgressStep": progress_step,
                 "TotalSteps": 6,
             })
