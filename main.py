@@ -1587,6 +1587,7 @@ def create_order(req: OrderCreateRequest):
                         encrypt_pii(req.email),
                         encrypt_pii(req.phone),
                         encrypt_pii(req.address),
+                        int(req.current_step or 2),
                     ),
                 )
                 row = cursor.fetchone()
