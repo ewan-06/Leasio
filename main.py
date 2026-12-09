@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from typing import Optional
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi.responses import Response
+import uuid
 import base64
 import stripe
 import asyncio
@@ -598,16 +599,8 @@ async def get_vehicle(cap_code: str):
     except Exception as e:
         return {"error": str(e)}
 
-
-@app.get("/api/get_makes")
-async def get_makes(vehicle_type: str = "car"):
-    v_type = "vans" if vehicle_type.lower() == "vans" else "car"
-    items = VEHICLE_CACHE.get(v_type, [])
-    makes_list = sorted({v["Make"] for v in items if v["Make"]})
-    return {"makes": makes_list}
-
-
 class RegisterRequest(BaseModel):
+    title: str
     first_name: str
     last_name: str
     email: str
@@ -1883,13 +1876,7 @@ async def upload_document(
             "hubspot": hubspot_result,
         }
         conn = None
-
-        return {
-            "success": True,
-            "document_id": inserted[0] if inserted else None,
-            "file_name": safe_name,
-            "uploaded_at": inserted[1].isoformat() if inserted and inserted[1] else None,
-        }
+        
     except Exception as e:
         if conn:
             conn.close()
@@ -2325,3 +2312,206 @@ def sync_document_to_hubspot(
         "contact_associated": bool(contact_id),
         "deal_associated": bool(deal_id),
     }
+
+class CustomerStepSyncRequest(BaseModel):
+    email: str
+    customer_id: Optional[str] = None
+
+    # dbo.Customers (Step 1)
+    title: Optional[str] = None
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    phone: Optional[str] = None
+    marketing: Optional[bool] = None
+
+    # dbo.CustomerDetails (Step 1: Personal & Address)
+    date_of_birth: Optional[str] = None
+    house_name: Optional[str] = None
+    street_address: Optional[str] = None
+    city: Optional[str] = None
+    county: Optional[str] = None
+    post_code: Optional[str] = None
+    years_at_add: Optional[int] = None
+    months_at_add: Optional[int] = None
+
+
+    # dbo.CustomerDetails (Step 2: Employment & Income)
+    employment_type: Optional[str] = None
+    emp_role: Optional[str] = None
+    emp_sub_role: Optional[str] = None
+    degree: Optional[str] = None
+    graduation_date: Optional[int] = None
+    annual_income: Optional[int] = None
+
+    # dbo.CustomerDetails (Step 3: Bank & Billing)
+    account_name: Optional[str] = None
+    account_num: Optional[str] = None
+    sort_code: Optional[str] = None
+    billing_house_name: Optional[str] = None
+    billing_street_address: Optional[str] = None
+    billing_city: Optional[str] = None
+    billing_county: Optional[str] = None
+    billing_post_code: Optional[str] = None
+
+
+def _clean_str(val: Optional[str], max_len: int) -> Optional[str]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s[:max_len] if s else None
+
+
+def _clean_int(val, min_val: int, max_val: int) -> Optional[int]:
+    if val is None or str(val).strip() == "":
+        return None
+    digits = re.sub(r"[^0-9-]", "", str(val))
+    if not digits or digits == "-":
+        return None
+    num = int(digits)
+    return max(min_val, min(max_val, num))
+
+
+def _clean_date(val: Optional[str]) -> Optional[str]:
+    if not val or not str(val).strip():
+        return None
+    s = str(val).strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+@app.post("/api/sync_customer_order_step")
+def sync_customer_order_step(req: CustomerStepSyncRequest):
+    email_norm = normalize_email(req.email)
+    if not email_norm:
+        raise HTTPException(status_code=400, detail="Email is required.")
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        # 1. Look up existing customer by CustomerID or Email
+        customer_id = None
+        if req.customer_id:
+            cursor.execute(
+                "SELECT CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE CAST(CustomerID AS VARCHAR(36)) = %s",
+                (req.customer_id.strip(),),
+            )
+            row = cursor.fetchone()
+            if row:
+                customer_id = row[0]
+
+        if not customer_id:
+            cursor.execute(
+                "SELECT CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
+                (email_norm,),
+            )
+            row = cursor.fetchone()
+            if row:
+                customer_id = row[0]
+
+        title = _clean_str(req.title, 10)
+        first_name = _clean_str(req.first_name, 100)
+        last_name = _clean_str(req.last_name, 100)
+        phone = _clean_str(req.phone, 25)
+        marketing_bit = (1 if req.marketing else 0) if req.marketing is not None else None
+
+        # 2. Insert or update dbo.Customers
+        if not customer_id:
+            customer_id = str(uuid.uuid4())
+            cursor.execute(
+                """
+                INSERT INTO dbo.Customers (CustomerID, Title, FirstName, LastName, Email, Phone, Marketing)
+                VALUES (CAST(%s AS UNIQUEIDENTIFIER), %s, %s, %s, %s, %s, %s)
+                """,
+                (customer_id, title, first_name, last_name, email_norm, phone, marketing_bit or 0),
+            )
+        else:
+            cust_updates = []
+            cust_params = []
+            for col, val in (
+                ("Title", title),
+                ("FirstName", first_name),
+                ("LastName", last_name),
+                ("Phone", phone),
+                ("Marketing", marketing_bit),
+            ):
+                if val is not None:
+                    cust_updates.append(f"{col} = %s")
+                    cust_params.append(val)
+
+            if cust_updates:
+                cust_params.append(customer_id)
+                cursor.execute(
+                    f"UPDATE dbo.Customers SET {', '.join(cust_updates)} WHERE CAST(CustomerID AS VARCHAR(36)) = %s",
+                    tuple(cust_params),
+                )
+
+        # 3. Ensure a dbo.CustomerDetails row exists for this CustomerID
+        cursor.execute(
+            "SELECT 1 FROM dbo.CustomerDetails WHERE CAST(CustomerID AS VARCHAR(36)) = %s",
+            (customer_id,),
+        )
+        if not cursor.fetchone():
+            cursor.execute(
+                "INSERT INTO dbo.CustomerDetails (CustomerID) VALUES (CAST(%s AS UNIQUEIDENTIFIER))",
+                (customer_id,),
+            )
+
+        # 4. Update only the dbo.CustomerDetails columns supplied in this step
+        detail_map = {
+            "DateOfBirth": _clean_date(req.date_of_birth),
+            "HouseName": _clean_str(req.house_name, 50),
+            "StreetAddress": _clean_str(req.street_address, 100),
+            "City": _clean_str(req.city, 50),
+            "County": _clean_str(req.county, 50),
+            "PostCode": _clean_str(req.post_code, 12),
+            "YearsAtAdd": _clean_int(req.years_at_add, 0, 255),
+            "MonthsAtAdd": _clean_int(req.months_at_add, 0, 255),
+            "EmploymentType": _clean_str(req.employment_type, 50),
+            "EmpRole": _clean_str(req.emp_role, 50),
+            "EmpSubRole": _clean_str(req.emp_sub_role, 100),
+            "Degree": _clean_str(req.degree, 100),
+            "GraduationDate": _clean_int(req.graduation_date, 1900, 2100),
+            "AnnualIncome": _clean_int(req.annual_income, 0, 2_000_000_000),
+            "AccountName": _clean_str(req.account_name, 100),
+            "AccountNum": _clean_str(re.sub(r"\D", "", req.account_num), 20) if req.account_num else None,
+            "SortCode": _clean_str(req.sort_code, 10),
+            "BillingHouseName": _clean_str(req.billing_house_name, 50),
+            "BillingStreetAddress": _clean_str(req.billing_street_address, 100),
+            "BillingCity": _clean_str(req.billing_city, 50),
+            "BillingCounty": _clean_str(req.billing_county, 50),
+            "BillingPostCode": _clean_str(req.billing_post_code, 12),
+        }
+
+        detail_updates = []
+        detail_params = []
+        for col, val in detail_map.items():
+            if val is not None:
+                detail_updates.append(f"{col} = %s")
+                detail_params.append(val)
+
+        if detail_updates:
+            detail_updates.append("UpdatedAt = SYSDATETIME()")
+            detail_params.append(customer_id)
+            cursor.execute(
+                f"UPDATE dbo.CustomerDetails SET {', '.join(detail_updates)} WHERE CAST(CustomerID AS VARCHAR(36)) = %s",
+                tuple(detail_params),
+            )
+
+        conn.commit()
+        conn.close()
+        conn = None
+        return {"success": True, "customer_id": customer_id}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        if conn:
+            conn.close()
+        print(f"Sync Customer Order Step Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
