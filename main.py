@@ -81,7 +81,7 @@ def find_customer_by_email(cursor, email: str):
             PhoneEncrypted,
             AddressEncrypted,
             PasswordHash
-        FROM dbo.Customers
+        FROM dbo.Accounts
         WHERE EmailEncrypted = CAST(%s AS VARBINARY(MAX))
         """,
         (email.strip(),),
@@ -101,7 +101,7 @@ def find_customer_by_email(cursor, email: str):
             PhoneEncrypted,
             AddressEncrypted,
             PasswordHash
-        FROM dbo.Customers
+        FROM dbo.Accounts
         """
     )
     for candidate in cursor.fetchall():
@@ -140,7 +140,7 @@ def find_customer_by_identifier(cursor, identifier: str):
             PhoneEncrypted,
             AddressEncrypted,
             PasswordHash
-        FROM dbo.Customers
+        FROM dbo.Accounts
         """
     )
 
@@ -628,7 +628,7 @@ def register_customer(request: RegisterRequest):
         cursor.execute(
             """
             SELECT EmailEncrypted, PhoneEncrypted
-            FROM dbo.Customers
+            FROM dbo.Accounts
             """
         )
         for row in cursor.fetchall():
@@ -648,7 +648,7 @@ def register_customer(request: RegisterRequest):
 
         cursor.execute(
             """
-            INSERT INTO dbo.Customers (
+            INSERT INTO dbo.Accounts (
                 FirstName, LastName,
                 EmailEncrypted, PhoneEncrypted, AddressEncrypted, PasswordHash
             )
@@ -1117,7 +1117,7 @@ def reset_password(req: ResetPasswordRequest):
 
         cursor.execute(
             """
-            UPDATE dbo.Customers
+            UPDATE dbo.Accounts
             SET PasswordHash = %s
             WHERE CAST(CustomerID AS VARCHAR(36)) = %s
             """,
@@ -1243,7 +1243,7 @@ def update_account_details(req: UpdateAccountRequest):
         cursor.execute(
             """
             SELECT CAST(CustomerID AS VARCHAR(36)), EmailEncrypted, PhoneEncrypted
-            FROM dbo.Customers
+            FROM dbo.Accounts
             WHERE CAST(CustomerID AS VARCHAR(36)) <> %s
             """,
             (customer_id,),
@@ -1266,7 +1266,7 @@ def update_account_details(req: UpdateAccountRequest):
             new_hash = bcrypt.hashpw(req.new_password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
             cursor.execute(
                 """
-                UPDATE dbo.Customers
+                UPDATE dbo.Accounts
                 SET FirstName = %s,
                     LastName = %s,
                     EmailEncrypted = CONVERT(VARBINARY(MAX), %s),
@@ -1280,7 +1280,7 @@ def update_account_details(req: UpdateAccountRequest):
         else:
             cursor.execute(
                 """
-                UPDATE dbo.Customers
+                UPDATE dbo.Accounts
                 SET FirstName = %s,
                     LastName = %s,
                     EmailEncrypted = CONVERT(VARBINARY(MAX), %s),
