@@ -74,7 +74,7 @@ def find_customer_by_email(cursor, email: str):
     cursor.execute(
         """
         SELECT
-            CAST(CustomerID AS VARCHAR(36)),
+            CAST(AccountID AS VARCHAR(36)),
             FirstName,
             LastName,
             EmailEncrypted,
@@ -94,7 +94,7 @@ def find_customer_by_email(cursor, email: str):
     cursor.execute(
         """
         SELECT
-            CAST(CustomerID AS VARCHAR(36)),
+            CAST(AccountID AS VARCHAR(36)),
             FirstName,
             LastName,
             EmailEncrypted,
@@ -133,7 +133,7 @@ def find_customer_by_identifier(cursor, identifier: str):
     cursor.execute(
         """
         SELECT
-            CAST(CustomerID AS VARCHAR(36)),
+            CAST(AccountID AS VARCHAR(36)),
             FirstName,
             LastName,
             EmailEncrypted,
@@ -766,7 +766,7 @@ def save_quote(req: QuoteRequest):
 
         cursor.execute(
             """
-            INSERT INTO dbo.SavedQuotes (CustomerID, CAP_Code, Make, Model, Derivative, Term, Mileage, Initial, MonthlyRental, IsBusiness)
+            INSERT INTO dbo.SavedQuotes (AccountID, CAP_Code, Make, Model, Derivative, Term, Mileage, Initial, MonthlyRental, IsBusiness)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
@@ -815,7 +815,7 @@ def get_quotes(email: str):
         cursor.execute(
             """
             DELETE FROM dbo.SavedQuotes
-            WHERE CustomerID = %s
+            WHERE AccountID = %s
               AND SavedAt < DATEADD(day, -30, SYSDATETIME())
             """,
             (customer_id,),
@@ -826,7 +826,7 @@ def get_quotes(email: str):
             """
             SELECT QuoteID, CAP_Code, Make, Model, Derivative, Term, Mileage, Initial, MonthlyRental, IsBusiness, SavedAt
             FROM dbo.SavedQuotes
-            WHERE CustomerID = %s
+            WHERE AccountID = %s
             ORDER BY SavedAt DESC
             """,
             (customer_id,),
@@ -872,7 +872,7 @@ def delete_quote(req: DeleteQuoteRequest):
         cursor.execute(
             """
             DELETE FROM dbo.SavedQuotes
-            WHERE QuoteID = %s AND CustomerID = %s
+            WHERE QuoteID = %s AND AccountID = %s
             """,
             (req.quote_id, customer_id),
         )
@@ -1014,14 +1014,14 @@ def forgot_password(req: ForgotPasswordRequest):
             """
             UPDATE dbo.PasswordResets
             SET Used = 1
-            WHERE CAST(CustomerID AS VARCHAR(36)) = %s AND Used = 0
+            WHERE CAST(AccountID AS VARCHAR(36)) = %s AND Used = 0
             """,
             (customer_id,),
         )
 
         cursor.execute(
             """
-            INSERT INTO dbo.PasswordResets (CustomerID, TokenHash, ExpiresAt, Used)
+            INSERT INTO dbo.PasswordResets (AccountID, TokenHash, ExpiresAt, Used)
             VALUES (CAST(%s AS UNIQUEIDENTIFIER), %s, %s, 0)
             """,
             (customer_id, token_hash, expires_at),
@@ -1088,7 +1088,7 @@ def reset_password(req: ResetPasswordRequest):
 
         cursor.execute(
             """
-            SELECT TokenID, CAST(CustomerID AS VARCHAR(36)), ExpiresAt, Used
+            SELECT TokenID, CAST(AccountID AS VARCHAR(36)), ExpiresAt, Used
             FROM dbo.PasswordResets
             WHERE TokenHash = %s
             """,
@@ -1119,7 +1119,7 @@ def reset_password(req: ResetPasswordRequest):
             """
             UPDATE dbo.Accounts
             SET PasswordHash = %s
-            WHERE CAST(CustomerID AS VARCHAR(36)) = %s
+            WHERE CAST(AccountID AS VARCHAR(36)) = %s
             """,
             (new_hash, customer_id),
         )
@@ -1242,9 +1242,9 @@ def update_account_details(req: UpdateAccountRequest):
         # Prevent duplicate email or phone across other accounts
         cursor.execute(
             """
-            SELECT CAST(CustomerID AS VARCHAR(36)), EmailEncrypted, PhoneEncrypted
+            SELECT CAST(AccountID AS VARCHAR(36)), EmailEncrypted, PhoneEncrypted
             FROM dbo.Accounts
-            WHERE CAST(CustomerID AS VARCHAR(36)) <> %s
+            WHERE CAST(AccountID AS VARCHAR(36)) <> %s
             """,
             (customer_id,),
         )
@@ -1273,7 +1273,7 @@ def update_account_details(req: UpdateAccountRequest):
                     PhoneEncrypted = CONVERT(VARBINARY(MAX), %s),
                     AddressEncrypted = CONVERT(VARBINARY(MAX), %s),
                     PasswordHash = %s
-                WHERE CAST(CustomerID AS VARCHAR(36)) = %s
+                WHERE CAST(AccountID AS VARCHAR(36)) = %s
                 """,
                 (next_first, next_last, enc_email, enc_phone, enc_address, new_hash, customer_id),
             )
@@ -1286,7 +1286,7 @@ def update_account_details(req: UpdateAccountRequest):
                     EmailEncrypted = CONVERT(VARBINARY(MAX), %s),
                     PhoneEncrypted = CONVERT(VARBINARY(MAX), %s),
                     AddressEncrypted = CONVERT(VARBINARY(MAX), %s)
-                WHERE CAST(CustomerID AS VARCHAR(36)) = %s
+                WHERE CAST(AccountID AS VARCHAR(36)) = %s
                 """,
                 (next_first, next_last, enc_email, enc_phone, enc_address, customer_id),
             )
