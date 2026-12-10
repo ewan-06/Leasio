@@ -1794,14 +1794,18 @@ def ensure_payment_receipt_for_order(
     if existing_count and existing_count > 0:
         return
 
-    if not customer_id:
-        cursor.execute(
-            "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
-            (email_norm,),
-        )
-        cust_row = cursor.fetchone()
-        if cust_row:
-            customer_id = cust_row[0]
+        if not customer_id:
+            cursor.execute(
+                "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
+                (email_norm,),
+            )
+            cust_row = cursor.fetchone()
+            if cust_row:
+                customer_id = cust_row[0]
+
+        if not customer_id:
+            return
+
 
         else:
             cursor.execute(
@@ -1839,8 +1843,6 @@ def ensure_payment_receipt_for_order(
             pymssql.Binary(receipt_text),
         ),
     )
-
-
 
 
 @app.post("/api/upload_document")
@@ -1931,7 +1933,6 @@ def get_documents(email: str):
         conn = get_db_connection()
         cursor = conn.cursor()
 
-        # Auto-generate a receipt row for any paid order belonging to this customer
         cursor.execute(
             "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
             (email_norm,),
@@ -1939,6 +1940,15 @@ def get_documents(email: str):
         cust_row = cursor.fetchone()
         customer_id = cust_row[0] if cust_row else None
 
+        # Auto-generate a receipt row for any paid order belonging to this customer
+        cursor.execute(
+            """
+            SELECT OrderNumber, VehicleName, EmailEncrypted, PaidAt
+            FROM dbo.Orders
+            WHERE LOWER(LTRIM(RTRIM(PaymentStatus))) = 'paid'
+            """
+        )
+        paid_rows = cursor.fetchall()
         for pr in paid_rows:
             if normalize_email(decrypt_pii(pr[2])) == email_norm and pr[0]:
                 paid_str = pr[3].isoformat() if pr[3] else ""
@@ -1950,7 +1960,6 @@ def get_documents(email: str):
                     paid_str,
                     customer_id=customer_id,
                 )
-
         conn.commit()
 
         cursor.execute(
@@ -1970,6 +1979,7 @@ def get_documents(email: str):
             """,
             (email_norm,),
         )
+
         rows = cursor.fetchall()
         conn.close()
         conn = None
