@@ -1802,17 +1802,19 @@ def ensure_payment_receipt_for_order(cursor, email_norm: str, order_number: str,
     cursor.execute(
         """
         INSERT INTO dbo.CustomerDocuments (
-            CustomerEmail, OrderNumber, Category, DocumentType, FileName, ContentType, FileData
+            CustomerID, CustomerEmail, OrderNumber, Category, DocumentType, FileName, ContentType, FileData
         )
-        VALUES (%s, %s, 'receipt', 'Payment Receipt (£350)', %s, 'text/plain; charset=utf-8', %s)
+        VALUES (%s, %s, %s, 'receipt', 'Payment Receipt (£350)', %s, 'text/plain; charset=utf-8', %s)
         """,
         (
+            customer_id,
             email_norm,
             order_number,
             f"Leasio-Receipt-{order_number}.txt",
             pymssql.Binary(receipt_text),
         ),
     )
+
 
 
 @app.post("/api/upload_document")
