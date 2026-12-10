@@ -1807,7 +1807,7 @@ def ensure_payment_receipt_for_order(cursor, email_norm: str, order_number: str,
         VALUES (%s, %s, %s, 'receipt', 'Payment Receipt (£350)', %s, 'text/plain; charset=utf-8', %s)
         """,
         (
-            customer_id,
+            customerid,
             email_norm,
             order_number,
             f"Leasio-Receipt-{order_number}.txt",
