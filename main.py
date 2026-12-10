@@ -2642,19 +2642,19 @@ def sync_customer_order_step(req: CustomerStepSyncRequest):
         except Exception as hs_err:
             print(f"HubSpot forward exception (step {req.step}): {hs_err}")
 
-    return {"success": True, "customer_id": customer_id, "hubspot": hubspot_result}
+        return {"success": True, "customer_id": customer_id, "hubspot": hubspot_result}
 
-except HTTPException:
-    raise
-except Exception as e:
-    if conn:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-        conn.close()
-    print(f"Sync Customer Order Step Error: {e}")
-    raise HTTPException(status_code=500, detail=f"Could not sync customer step: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            conn.close()
+        print(f"Sync Customer Order Step Error: {e}")
+        raise HTTPException(status_code=500, detail=f"Could not sync customer step: {str(e)}")
 
 
 def build_finance_provider_payload(cursor, customer_email: str, order_number: str) -> dict:
