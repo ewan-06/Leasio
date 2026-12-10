@@ -1795,9 +1795,14 @@ def ensure_payment_receipt_for_order(
         return
 
     if not customer_id:
-        user_row = find_customer_by_email(cursor, email_norm)
-        if user_row:
-            customer_id = user_row[0]
+        cursor.execute(
+            "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
+            (email_norm,),
+        )
+        cust_row = cursor.fetchone()
+        if cust_row:
+            customer_id = cust_row[0]
+
         else:
             cursor.execute(
                 "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
@@ -1907,7 +1912,6 @@ async def upload_document(
             "uploaded_at": inserted[1].isoformat() if inserted and inserted[1] else None,
             "hubspot": hubspot_result,
         }
-        conn = None
         
     except Exception as e:
         if conn:
@@ -1929,17 +1933,24 @@ def get_documents(email: str):
 
         # Auto-generate a receipt row for any paid order belonging to this customer
         cursor.execute(
-            """
-            SELECT OrderNumber, VehicleName, EmailEncrypted, PaidAt
-            FROM dbo.Orders
-            WHERE LOWER(LTRIM(RTRIM(PaymentStatus))) = 'paid'
-            """
+            "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
+            (email_norm,),
         )
-        paid_rows = cursor.fetchall()
+        cust_row = cursor.fetchone()
+        customer_id = cust_row[0] if cust_row else None
+
         for pr in paid_rows:
             if normalize_email(decrypt_pii(pr[2])) == email_norm and pr[0]:
                 paid_str = pr[3].isoformat() if pr[3] else ""
-                ensure_payment_receipt_for_order(cursor, email_norm, pr[0].strip(), pr[1] or "Lease Vehicle", paid_str)
+                ensure_payment_receipt_for_order(
+                    cursor,
+                    email_norm,
+                    pr[0].strip(),
+                    pr[1] or "Lease Vehicle",
+                    paid_str,
+                    customer_id=customer_id,
+                )
+
         conn.commit()
 
         cursor.execute(
