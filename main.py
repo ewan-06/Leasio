@@ -40,6 +40,15 @@ def encrypt_pii(value: str):
         return pymssql.Binary(_fernet.encrypt(clean.encode("utf-8")))
     return pymssql.Binary(clean.encode("utf-16-le"))
 
+def encrypt_optional_pii(val) -> Optional[pymssql.Binary]:
+    """Returns None if omitted/blank so partial step updates don't overwrite earlier steps."""
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    return encrypt_pii(s)
+
 def decrypt_pii(value) -> str:
     """Decrypts Fernet-encrypted values and falls back to UTF-16LE for legacy rows."""
     if value is None:
@@ -2313,6 +2322,153 @@ def sync_document_to_hubspot(
         "deal_associated": bool(deal_id),
     }
 
+HUBSPOT_PORTAL_ID = "149894181"
+HUBSPOT_STEP_FORM_IDS = {
+    1: "dd69ffa0-23f8-49a5-bfb2-031c6ccde66b",  # Order Form
+    2: "75ea36ba-96ea-4da0-bac9-e1dd0729c6a6",  # Employment Details
+    3: "795366a9-031c-4f8e-b6d1-84bcacaef91b",  # Payment / Bank Details
+}
+HUBSPOT_MARKETING_SUBSCRIPTION_ID = 4322019656
+
+
+class CustomerStepSyncRequest(BaseModel):
+    step: int = 1
+    email: str
+    customer_id: Optional[str] = None
+    page_uri: Optional[str] = "https://leasio.co.uk/order"
+
+    # Optional quote metadata (attached on Step 1)
+    cap_code: Optional[str] = None
+    vehicle_name: Optional[str] = None
+    customer_type: Optional[str] = None
+    term: Optional[str] = None
+    mileage: Optional[str] = None
+    initial: Optional[str] = None
+    monthly: Optional[str] = None
+    order_number: Optional[str] = None
+
+    # dbo.Customers (Step 1)
+    title: Optional[str] = None
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    phone: Optional[str] = None
+    marketing: Optional[bool] = None
+    consent_processing: Optional[bool] = True
+
+    # dbo.CustomerDetails (Step 1: Personal & Address)
+    date_of_birth: Optional[str] = None
+    house_name: Optional[str] = None
+    street_address: Optional[str] = None
+    city: Optional[str] = None
+    county: Optional[str] = None
+    post_code: Optional[str] = None
+    years_at_add: Optional[int] = None
+    months_at_add: Optional[int] = None
+
+    # dbo.CustomerDetails (Step 2: Employment & Income)
+    employment_type: Optional[str] = None
+    emp_role: Optional[str] = None
+    emp_sub_role: Optional[str] = None
+    degree: Optional[str] = None
+    graduation_date: Optional[int] = None
+    annual_income: Optional[int] = None
+
+    # dbo.CustomerDetails (Step 3: Bank & Billing)
+    account_name: Optional[str] = None
+    account_num: Optional[str] = None
+    sort_code: Optional[str] = None
+    billing_house_name: Optional[str] = None
+    billing_street_address: Optional[str] = None
+    billing_city: Optional[str] = None
+    billing_county: Optional[str] = None
+    billing_post_code: Optional[str] = None
+
+
+def forward_step_to_hubspot(req: CustomerStepSyncRequest, email_norm: str) -> dict:
+    """Forwards a completed order step to HubSpot EU1 Forms API v3."""
+    form_id = HUBSPOT_STEP_FORM_IDS.get(req.step)
+    if not form_id:
+        return {"synced": False, "reason": f"Unknown step {req.step}"}
+
+    def add_field(fields_list: list, hs_name: str, value):
+        if value is not None and str(value).strip() != "":
+            fields_list.append({"name": hs_name, "value": str(value).strip()})
+
+    fields = [{"name": "email", "value": email_norm}]
+
+    if req.step == 1:
+        add_field(fields, "title", req.title)
+        add_field(fields, "firstname", req.first_name)
+        add_field(fields, "lastname", req.last_name)
+        add_field(fields, "phone", req.phone)
+        add_field(fields, "dob", _clean_date(req.date_of_birth))
+        add_field(fields, "house_namenumber", req.house_name)
+        add_field(fields, "address", req.street_address)
+        add_field(fields, "city", req.city)
+        add_field(fields, "state", req.county)
+        add_field(fields, "post_code", req.post_code)
+        add_field(fields, "years_at_address", req.years_at_add)
+        add_field(fields, "months_at_address", req.months_at_add)
+        # Hidden quote fields
+        add_field(fields, "cap_code", req.cap_code)
+        add_field(fields, "vehicle_name", req.vehicle_name)
+        add_field(fields, "customer_type", req.customer_type)
+        add_field(fields, "term", req.term)
+        add_field(fields, "mileage", req.mileage)
+        add_field(fields, "initial", req.initial)
+        add_field(fields, "monthly", req.monthly)
+        add_field(fields, "order_number", req.order_number)
+
+    elif req.step == 2:
+        add_field(fields, "employment_contract", req.employment_type)
+        add_field(fields, "employment_role", req.emp_role)
+        add_field(fields, "employment_sub_role", req.emp_sub_role)
+        add_field(fields, "university_degree", req.degree)
+        add_field(fields, "graduation_date", req.graduation_date)
+        add_field(fields, "annual_income", req.annual_income)
+
+    elif req.step == 3:
+        add_field(fields, "account_holder_name", req.account_name)
+        add_field(fields, "account_number", re.sub(r"\D", "", req.account_num) if req.account_num else None)
+        add_field(fields, "sort_code", req.sort_code)
+        add_field(fields, "house_namenumber", req.billing_house_name)
+        add_field(fields, "address", req.billing_street_address)
+        add_field(fields, "city", req.billing_city)
+        add_field(fields, "uk_county", req.billing_county)
+        add_field(fields, "post_code", req.billing_post_code)
+
+    payload = {
+        "fields": fields,
+        "context": {
+            "pageUri": req.page_uri or "https://leasio.co.uk/order",
+            "pageName": f"Order Vehicle - Step {req.step}",
+        },
+    }
+
+    if req.step == 1:
+        payload["legalConsentOptions"] = {
+            "consent": {
+                "consentToProcess": bool(req.consent_processing),
+                "text": "I agree to allow Leasio to store and process my personal data.",
+                "communications": [
+                    {
+                        "value": bool(req.marketing),
+                        "subscriptionTypeId": HUBSPOT_MARKETING_SUBSCRIPTION_ID,
+                        "text": "I agree to receive marketing communications from Leasio.",
+                    }
+                ],
+            }
+        }
+
+    url = f"https://api-eu1.hsforms.com/submissions/v3/integration/submit/{HUBSPOT_PORTAL_ID}/{form_id}"
+    resp = requests.post(url, json=payload, timeout=15)
+    if not resp.ok:
+        print(f"HubSpot Forms API error (step {req.step}, {resp.status_code}): {resp.text}")
+        return {"synced": False, "status_code": resp.status_code, "error": resp.text}
+
+    return {"synced": True}
+
+
 class CustomerStepSyncRequest(BaseModel):
     email: str
     customer_id: Optional[str] = None
@@ -2414,10 +2570,11 @@ def sync_customer_order_step(req: CustomerStepSyncRequest):
             if row:
                 customer_id = row[0]
 
-        title = _clean_str(req.title, 10)
+                title = _clean_str(req.title, 10)
         first_name = _clean_str(req.first_name, 100)
         last_name = _clean_str(req.last_name, 100)
-        phone = _clean_str(req.phone, 25)
+        phone_clean = _clean_str(req.phone, 25)
+        enc_phone = encrypt_optional_pii(phone_clean)
         marketing_bit = (1 if req.marketing else 0) if req.marketing is not None else None
 
         # 2. Insert or update dbo.Customers
@@ -2426,22 +2583,27 @@ def sync_customer_order_step(req: CustomerStepSyncRequest):
             cursor.execute(
                 """
                 INSERT INTO dbo.Customers (CustomerID, Title, FirstName, LastName, Email, Phone, Marketing)
-                VALUES (CAST(%s AS UNIQUEIDENTIFIER), %s, %s, %s, %s, %s, %s)
+                VALUES (
+                    CAST(%s AS UNIQUEIDENTIFIER),
+                    %s, %s, %s, %s,
+                    CONVERT(VARBINARY(MAX), %s),
+                    %s
+                )
                 """,
-                (customer_id, title, first_name, last_name, email_norm, phone, marketing_bit or 0),
+                (customer_id, title, first_name, last_name, email_norm, enc_phone, marketing_bit or 0),
             )
         else:
             cust_updates = []
             cust_params = []
-            for col, val in (
-                ("Title", title),
-                ("FirstName", first_name),
-                ("LastName", last_name),
-                ("Phone", phone),
-                ("Marketing", marketing_bit),
+            for col, val, is_bin in (
+                ("Title", title, False),
+                ("FirstName", first_name, False),
+                ("LastName", last_name, False),
+                ("Phone", enc_phone, True),
+                ("Marketing", marketing_bit, False),
             ):
                 if val is not None:
-                    cust_updates.append(f"{col} = %s")
+                    cust_updates.append(f"{col} = CONVERT(VARBINARY(MAX), %s)" if is_bin else f"{col} = %s")
                     cust_params.append(val)
 
             if cust_updates:
@@ -2450,6 +2612,7 @@ def sync_customer_order_step(req: CustomerStepSyncRequest):
                     f"UPDATE dbo.Customers SET {', '.join(cust_updates)} WHERE CAST(CustomerID AS VARCHAR(36)) = %s",
                     tuple(cust_params),
                 )
+
 
         # 3. Ensure a dbo.CustomerDetails row exists for this CustomerID
         cursor.execute(
@@ -2463,37 +2626,45 @@ def sync_customer_order_step(req: CustomerStepSyncRequest):
             )
 
         # 4. Update only the dbo.CustomerDetails columns supplied in this step
-        detail_map = {
-            "DateOfBirth": _clean_date(req.date_of_birth),
-            "HouseName": _clean_str(req.house_name, 50),
-            "StreetAddress": _clean_str(req.street_address, 100),
-            "City": _clean_str(req.city, 50),
-            "County": _clean_str(req.county, 50),
-            "PostCode": _clean_str(req.post_code, 12),
-            "YearsAtAdd": _clean_int(req.years_at_add, 0, 255),
-            "MonthsAtAdd": _clean_int(req.months_at_add, 0, 255),
-            "EmploymentType": _clean_str(req.employment_type, 50),
-            "EmpRole": _clean_str(req.emp_role, 50),
-            "EmpSubRole": _clean_str(req.emp_sub_role, 100),
-            "Degree": _clean_str(req.degree, 100),
-            "GraduationDate": _clean_int(req.graduation_date, 1900, 2100),
-            "AnnualIncome": _clean_int(req.annual_income, 0, 2_000_000_000),
-            "AccountName": _clean_str(req.account_name, 100),
-            "AccountNum": _clean_str(re.sub(r"\D", "", req.account_num), 20) if req.account_num else None,
-            "SortCode": _clean_str(req.sort_code, 10),
-            "BillingHouseName": _clean_str(req.billing_house_name, 50),
-            "BillingStreetAddress": _clean_str(req.billing_street_address, 100),
-            "BillingCity": _clean_str(req.billing_city, 50),
-            "BillingCounty": _clean_str(req.billing_county, 50),
-            "BillingPostCode": _clean_str(req.billing_post_code, 12),
-        }
+                # Normalize sensitive fields before encrypting
+        dob_clean = _clean_date(req.date_of_birth)
+        income_clean = _clean_int(req.annual_income, 0, 2_000_000_000)
+        acct_num_clean = _clean_str(re.sub(r"\D", "", req.account_num), 20) if req.account_num else None
+        sort_code_clean = _clean_str(re.sub(r"\D", "", req.sort_code), 10) if req.sort_code else None
+
+        # (column_name, value, is_encrypted_binary)
+        detail_fields = [
+            ("DateOfBirth", encrypt_optional_pii(dob_clean), True),
+            ("HouseName", encrypt_optional_pii(_clean_str(req.house_name, 50)), True),
+            ("StreetAddress", encrypt_optional_pii(_clean_str(req.street_address, 100)), True),
+            ("City", encrypt_optional_pii(_clean_str(req.city, 50)), True),
+            ("County", encrypt_optional_pii(_clean_str(req.county, 50)), True),
+            ("PostCode", encrypt_optional_pii(_clean_str(req.post_code, 12)), True),
+            ("YearsAtAdd", _clean_int(req.years_at_add if req.years_at_add is not None else req.year_at_add, 0, 255), False),
+            ("MonthsAtAdd", _clean_int(req.months_at_add, 0, 255), False),
+            ("EmploymentType", _clean_str(req.employment_type, 50), False),
+            ("EmpRole", _clean_str(req.emp_role, 50), False),
+            ("EmpSubRole", _clean_str(req.emp_sub_role, 100), False),
+            ("Degree", _clean_str(req.degree, 100), False),
+            ("GraduationDate", _clean_int(req.graduation_date, 1900, 2100), False),
+            ("AnnualIncome", encrypt_optional_pii(str(income_clean)) if income_clean is not None else None, True),
+            ("AccountName", encrypt_optional_pii(_clean_str(req.account_name, 100)), True),
+            ("AccountNum", encrypt_optional_pii(acct_num_clean), True),
+            ("SortCode", encrypt_optional_pii(sort_code_clean), True),
+            ("BillingHouseName", encrypt_optional_pii(_clean_str(req.billing_house_name, 50)), True),
+            ("BillingStreetAddress", encrypt_optional_pii(_clean_str(req.billing_street_address, 100)), True),
+            ("BillingCity", encrypt_optional_pii(_clean_str(req.billing_city, 50)), True),
+            ("BillingCounty", encrypt_optional_pii(_clean_str(req.billing_county, 50)), True),
+            ("BillingPostCode", encrypt_optional_pii(_clean_str(req.billing_post_code, 12)), True),
+        ]
 
         detail_updates = []
         detail_params = []
-        for col, val in detail_map.items():
+        for col, val, is_bin in detail_fields:
             if val is not None:
-                detail_updates.append(f"{col} = %s")
+                detail_updates.append(f"{col} = CONVERT(VARBINARY(MAX), %s)" if is_bin else f"{col} = %s")
                 detail_params.append(val)
+
 
         if detail_updates:
             detail_updates.append("UpdatedAt = SYSDATETIME()")
@@ -2506,12 +2677,72 @@ def sync_customer_order_step(req: CustomerStepSyncRequest):
         conn.commit()
         conn.close()
         conn = None
-        return {"success": True, "customer_id": customer_id}
 
-    except HTTPException:
-        raise
-    except Exception as e:
-        if conn:
-            conn.close()
-        print(f"Sync Customer Order Step Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        hubspot_result = {"synced": False}
+        try:
+            hubspot_result = forward_step_to_hubspot(req, email_norm)
+        except Exception as hs_err:
+            print(f"HubSpot forward exception (step {req.step}): {hs_err}")
+
+        return {"success": True, "customer_id": customer_id, "hubspot": hubspot_result}
+
+def build_finance_provider_payload(cursor, customer_email: str, order_number: str) -> dict:
+    """Decrypts customer & financial details in memory solely for outbound finance submission."""
+    email_norm = normalize_email(customer_email)
+    cursor.execute(
+        """
+        SELECT
+            c.Title, c.FirstName, c.LastName, c.Email, c.Phone,
+            d.DateOfBirth, d.HouseName, d.StreetAddress, d.City, d.County, d.PostCode,
+            d.YearsAtAdd, d.MonthsAtAdd,
+            d.EmploymentType, d.EmpRole, d.EmpSubRole, d.Degree, d.GraduationDate, d.AnnualIncome,
+            d.AccountName, d.AccountNum, d.SortCode,
+            d.BillingHouseName, d.BillingStreetAddress, d.BillingCity, d.BillingCounty, d.BillingPostCode
+        FROM dbo.Customers c
+        INNER JOIN dbo.CustomerDetails d ON c.CustomerID = d.CustomerID
+        WHERE LOWER(LTRIM(RTRIM(c.Email))) = %s
+        """,
+        (email_norm,),
+    )
+    row = cursor.fetchone()
+    if not row:
+        raise ValueError("Customer details not found for finance application.")
+
+    return {
+        "order_number": order_number,
+        "applicant": {
+            "title": row[0] or "",
+            "first_name": row[1] or "",
+            "last_name": row[2] or "",
+            "email": row[3] or "",
+            "phone": decrypt_pii(row[4]),
+            "date_of_birth": decrypt_pii(row[5]),
+        },
+        "address": {
+            "house_name": decrypt_pii(row[6]),
+            "street": decrypt_pii(row[7]),
+            "city": decrypt_pii(row[8]),
+            "county": decrypt_pii(row[9]),
+            "postcode": decrypt_pii(row[10]),
+            "years_at_address": row[11],
+            "months_at_address": row[12],
+        },
+        "employment": {
+            "type": row[13] or "",
+            "role": row[14] or "",
+            "sub_role": row[15] or "",
+            "degree": row[16] or "",
+            "graduation_year": row[17],
+            "annual_income_gbp": int(decrypt_pii(row[18]) or 0),
+        },
+        "bank_and_billing": {
+            "account_name": decrypt_pii(row[19]),
+            "account_number": decrypt_pii(row[20]),
+            "sort_code": decrypt_pii(row[21]),
+            "billing_house_name": decrypt_pii(row[22]),
+            "billing_street": decrypt_pii(row[23]),
+            "billing_city": decrypt_pii(row[24]),
+            "billing_county": decrypt_pii(row[25]),
+            "billing_postcode": decrypt_pii(row[26]),
+        },
+    }
