@@ -1773,7 +1773,14 @@ ALLOWED_DOC_TYPES = {
 }
 
 
-def ensure_payment_receipt_for_order(cursor, email_norm: str, order_number: str, vehicle_name: str, paid_at_str: str):
+def ensure_payment_receipt_for_order(
+    cursor,
+    email_norm: str,
+    order_number: str,
+    vehicle_name: str,
+    paid_at_str: str,
+    customer_id=None,
+):
     """Creates a downloadable £350 processing fee receipt record once if not already present."""
     cursor.execute(
         """
@@ -1786,6 +1793,19 @@ def ensure_payment_receipt_for_order(cursor, email_norm: str, order_number: str,
     existing_count = cursor.fetchone()[0]
     if existing_count and existing_count > 0:
         return
+
+    if not customer_id:
+        user_row = find_customer_by_email(cursor, email_norm)
+        if user_row:
+            customer_id = user_row[0]
+        else:
+            cursor.execute(
+                "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
+                (email_norm,),
+            )
+            cust_row = cursor.fetchone()
+            if cust_row:
+                customer_id = cust_row[0]
 
     receipt_text = (
         "LEASIO — ORDER PROCESSING FEE RECEIPT\n"
@@ -1807,13 +1827,14 @@ def ensure_payment_receipt_for_order(cursor, email_norm: str, order_number: str,
         VALUES (%s, %s, %s, 'receipt', 'Payment Receipt (£350)', %s, 'text/plain; charset=utf-8', %s)
         """,
         (
-            customerid,
+            customer_id,
             email_norm,
             order_number,
             f"Leasio-Receipt-{order_number}.txt",
             pymssql.Binary(receipt_text),
         ),
     )
+
 
 
 
