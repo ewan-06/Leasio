@@ -2469,47 +2469,6 @@ def forward_step_to_hubspot(req: CustomerStepSyncRequest, email_norm: str) -> di
     return {"synced": True}
 
 
-class CustomerStepSyncRequest(BaseModel):
-    email: str
-    customer_id: Optional[str] = None
-
-    # dbo.Customers (Step 1)
-    title: Optional[str] = None
-    first_name: Optional[str] = None
-    last_name: Optional[str] = None
-    phone: Optional[str] = None
-    marketing: Optional[bool] = None
-
-    # dbo.CustomerDetails (Step 1: Personal & Address)
-    date_of_birth: Optional[str] = None
-    house_name: Optional[str] = None
-    street_address: Optional[str] = None
-    city: Optional[str] = None
-    county: Optional[str] = None
-    post_code: Optional[str] = None
-    years_at_add: Optional[int] = None
-    months_at_add: Optional[int] = None
-
-
-    # dbo.CustomerDetails (Step 2: Employment & Income)
-    employment_type: Optional[str] = None
-    emp_role: Optional[str] = None
-    emp_sub_role: Optional[str] = None
-    degree: Optional[str] = None
-    graduation_date: Optional[int] = None
-    annual_income: Optional[int] = None
-
-    # dbo.CustomerDetails (Step 3: Bank & Billing)
-    account_name: Optional[str] = None
-    account_num: Optional[str] = None
-    sort_code: Optional[str] = None
-    billing_house_name: Optional[str] = None
-    billing_street_address: Optional[str] = None
-    billing_city: Optional[str] = None
-    billing_county: Optional[str] = None
-    billing_post_code: Optional[str] = None
-
-
 def _clean_str(val: Optional[str], max_len: int) -> Optional[str]:
     if val is None:
         return None
@@ -2570,7 +2529,7 @@ def sync_customer_order_step(req: CustomerStepSyncRequest):
             if row:
                 customer_id = row[0]
 
-                title = _clean_str(req.title, 10)
+        title = _clean_str(req.title, 10)
         first_name = _clean_str(req.first_name, 100)
         last_name = _clean_str(req.last_name, 100)
         phone_clean = _clean_str(req.phone, 25)
@@ -2626,13 +2585,12 @@ def sync_customer_order_step(req: CustomerStepSyncRequest):
             )
 
         # 4. Update only the dbo.CustomerDetails columns supplied in this step
-                # Normalize sensitive fields before encrypting
+        # Normalize sensitive fields before encrypting
         dob_clean = _clean_date(req.date_of_birth)
         income_clean = _clean_int(req.annual_income, 0, 2_000_000_000)
         acct_num_clean = _clean_str(re.sub(r"\D", "", req.account_num), 20) if req.account_num else None
         sort_code_clean = _clean_str(re.sub(r"\D", "", req.sort_code), 10) if req.sort_code else None
 
-        # (column_name, value, is_encrypted_binary)
         detail_fields = [
             ("DateOfBirth", encrypt_optional_pii(dob_clean), True),
             ("HouseName", encrypt_optional_pii(_clean_str(req.house_name, 50)), True),
@@ -2640,7 +2598,7 @@ def sync_customer_order_step(req: CustomerStepSyncRequest):
             ("City", encrypt_optional_pii(_clean_str(req.city, 50)), True),
             ("County", encrypt_optional_pii(_clean_str(req.county, 50)), True),
             ("PostCode", encrypt_optional_pii(_clean_str(req.post_code, 12)), True),
-            ("YearsAtAdd", _clean_int(req.years_at_add if req.years_at_add is not None else req.year_at_add, 0, 255), False),
+            ("YearsAtAdd", _clean_int(req.years_at_add, 0, 255), False),
             ("MonthsAtAdd", _clean_int(req.months_at_add, 0, 255), False),
             ("EmploymentType", _clean_str(req.employment_type, 50), False),
             ("EmpRole", _clean_str(req.emp_role, 50), False),
@@ -2684,7 +2642,20 @@ def sync_customer_order_step(req: CustomerStepSyncRequest):
         except Exception as hs_err:
             print(f"HubSpot forward exception (step {req.step}): {hs_err}")
 
-        return {"success": True, "customer_id": customer_id, "hubspot": hubspot_result}
+    return {"success": True, "customer_id": customer_id, "hubspot": hubspot_result}
+
+except HTTPException:
+    raise
+except Exception as e:
+    if conn:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
+    print(f"Sync Customer Order Step Error: {e}")
+    raise HTTPException(status_code=500, detail=f"Could not sync customer step: {str(e)}")
+
 
 def build_finance_provider_payload(cursor, customer_email: str, order_number: str) -> dict:
     """Decrypts customer & financial details in memory solely for outbound finance submission."""
