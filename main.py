@@ -2864,3 +2864,28 @@ def build_finance_provider_payload(cursor, customer_email: str, order_number: st
             "billing_postcode": decrypt_pii(row[26]),
         },
     }
+
+@app.get("/api/sort_code_lookup")
+def sort_code_lookup(sort_code: str):
+    digits = re.sub(r"\D", "", sort_code or "")
+    if len(digits) != 6:
+        return {"bank_name": None, "domain": None}
+
+    api_key = os.getenv("API_NINJAS_KEY", "").strip()
+    if not api_key:
+        return {"bank_name": None, "domain": None}
+
+    try:
+        resp = requests.get(
+            "https://api.api-ninjas.com/v1/sortcode",
+            params={"sort_code": digits},
+            headers={"X-Api-Key": api_key},
+            timeout=4,
+        )
+        if not resp.ok:
+            return {"bank_name": None, "domain": None}
+        data = resp.json()
+        bank_name = (data.get("bank_name") or "").strip() if isinstance(data, dict) else ""
+        return {"bank_name": bank_name or None, "domain": None}
+    except Exception:
+        return {"bank_name": None, "domain": None}
