@@ -1794,18 +1794,17 @@ def ensure_payment_receipt_for_order(
     if existing_count and existing_count > 0:
         return
 
-        if not customer_id:
-            cursor.execute(
-                "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
-                (email_norm,),
-            )
-            cust_row = cursor.fetchone()
-            if cust_row:
-                customer_id = cust_row[0]
+    if not customer_id:
+        cursor.execute(
+            "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
+            (email_norm,),
+        )
+        cust_row = cursor.fetchone()
+        if cust_row:
+            customer_id = cust_row[0]
 
-        if not customer_id:
-            return
-
+    if not customer_id:
+        return
 
         else:
             cursor.execute(
@@ -2799,7 +2798,7 @@ def build_finance_provider_payload(cursor, customer_email: str, order_number: st
     if not row:
         raise ValueError("Customer details not found for finance application.")
 
-            cursor.execute(
+    cursor.execute(
         """
         SELECT
             pa.HouseName, pa.StreetAddress, pa.City, pa.County, pa.PostCode,
