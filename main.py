@@ -1806,14 +1806,14 @@ def ensure_payment_receipt_for_order(
     if not customer_id:
         return
 
-        else:
-            cursor.execute(
-                "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
-                (email_norm,),
-            )
-            cust_row = cursor.fetchone()
-            if cust_row:
-                customer_id = cust_row[0]
+    else:
+        cursor.execute(
+            "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
+            (email_norm,),
+        )
+        cust_row = cursor.fetchone()
+        if cust_row:
+            customer_id = cust_row[0]
 
     receipt_text = (
         "LEASIO — ORDER PROCESSING FEE RECEIPT\n"
