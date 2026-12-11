@@ -2374,6 +2374,14 @@ HUBSPOT_STEP_FORM_IDS = {
 }
 HUBSPOT_MARKETING_SUBSCRIPTION_ID = 4322019656
 
+class PreviousAddressItem(BaseModel):
+    house_name: Optional[str] = None
+    street_address: Optional[str] = None
+    city: Optional[str] = None
+    county: Optional[str] = None
+    post_code: Optional[str] = None
+    years_at_add: Optional[int] = 0
+    months_at_add: Optional[int] = 0
 
 class CustomerStepSyncRequest(BaseModel):
     step: int = 1
@@ -2408,6 +2416,7 @@ class CustomerStepSyncRequest(BaseModel):
     post_code: Optional[str] = None
     years_at_add: Optional[int] = None
     months_at_add: Optional[int] = None
+    previous_addresses: Optional[list[PreviousAddressItem]] = None
 
     # dbo.CustomerDetails (Step 2: Employment & Income)
     employment_type: Optional[str] = None
@@ -2427,6 +2436,24 @@ class CustomerStepSyncRequest(BaseModel):
     billing_county: Optional[str] = None
     billing_post_code: Optional[str] = None
 
+def _format_previous_addresses_for_hubspot(items: Optional[list[PreviousAddressItem]]) -> Optional[str]:
+    if not items:
+        return None
+    lines = []
+    for idx, addr in enumerate(items, start=1):
+        parts = [
+            _clean_str(addr.house_name, 50),
+            _clean_str(addr.street_address, 100),
+            _clean_str(addr.city, 50),
+            _clean_str(addr.county, 50),
+            _clean_str(addr.post_code, 12),
+        ]
+        line = ", ".join(p for p in parts if p)
+        yrs = _clean_int(addr.years_at_add, 0, 99) or 0
+        mos = _clean_int(addr.months_at_add, 0, 11) or 0
+        if line:
+            lines.append(f"{idx}. {line} ({yrs}y {mos}m)")
+    return "\n".join(lines) if lines else None
 
 def forward_step_to_hubspot(req: CustomerStepSyncRequest, email_norm: str) -> dict:
     """Forwards a completed order step to HubSpot EU1 Forms API v3."""
@@ -2453,6 +2480,7 @@ def forward_step_to_hubspot(req: CustomerStepSyncRequest, email_norm: str) -> di
         add_field(fields, "post_code", req.post_code)
         add_field(fields, "years_at_address", req.years_at_add)
         add_field(fields, "months_at_address", req.months_at_add)
+        add_field(fields, "previous_addresses", _format_previous_addresses_for_hubspot(req.previous_addresses))
         # Hidden quote fields
         add_field(fields, "cap_code", req.cap_code)
         add_field(fields, "vehicle_name", req.vehicle_name)
@@ -2676,6 +2704,54 @@ def sync_customer_order_step(req: CustomerStepSyncRequest):
                 tuple(detail_params),
             )
 
+                # 5. Replace previous addresses when Step 1 is submitted
+        if req.step == 1:
+            cursor.execute(
+                "DELETE FROM dbo.CustomerPreviousAddresses WHERE CAST(CustomerID AS VARCHAR(36)) = %s",
+                (customer_id,),
+            )
+            for idx, addr in enumerate(req.previous_addresses or [], start=1):
+                house_enc = encrypt_optional_pii(_clean_str(addr.house_name, 50))
+                street_enc = encrypt_optional_pii(_clean_str(addr.street_address, 100))
+                city_enc = encrypt_optional_pii(_clean_str(addr.city, 50))
+                county_enc = encrypt_optional_pii(_clean_str(addr.county, 50))
+                postcode_enc = encrypt_optional_pii(_clean_str(addr.post_code, 12))
+                yrs_val = _clean_int(addr.years_at_add, 0, 99) or 0
+                mos_val = _clean_int(addr.months_at_add, 0, 11) or 0
+
+                if not any((house_enc, street_enc, city_enc, postcode_enc)):
+                    continue
+
+                cursor.execute(
+                    """
+                    INSERT INTO dbo.CustomerPreviousAddresses (
+                        CustomerID, SequenceOrder,
+                        HouseName, StreetAddress, City, County, PostCode,
+                        YearsAtAdd, MonthsAtAdd
+                    )
+                    VALUES (
+                        CAST(%s AS UNIQUEIDENTIFIER), %s,
+                        CONVERT(VARBINARY(MAX), %s),
+                        CONVERT(VARBINARY(MAX), %s),
+                        CONVERT(VARBINARY(MAX), %s),
+                        CONVERT(VARBINARY(MAX), %s),
+                        CONVERT(VARBINARY(MAX), %s),
+                        %s, %s
+                    )
+                    """,
+                    (
+                        customer_id,
+                        idx,
+                        house_enc,
+                        street_enc,
+                        city_enc,
+                        county_enc,
+                        postcode_enc,
+                        yrs_val,
+                        mos_val,
+                    ),
+                )
+
         conn.commit()
         conn.close()
         conn = None
@@ -2723,6 +2799,32 @@ def build_finance_provider_payload(cursor, customer_email: str, order_number: st
     if not row:
         raise ValueError("Customer details not found for finance application.")
 
+            cursor.execute(
+        """
+        SELECT
+            pa.HouseName, pa.StreetAddress, pa.City, pa.County, pa.PostCode,
+            pa.YearsAtAdd, pa.MonthsAtAdd
+        FROM dbo.CustomerPreviousAddresses pa
+        INNER JOIN dbo.Customers c ON pa.CustomerID = c.CustomerID
+        WHERE LOWER(LTRIM(RTRIM(c.Email))) = %s
+        ORDER BY pa.SequenceOrder ASC
+        """,
+        (email_norm,),
+    )
+    prev_rows = cursor.fetchall()
+    previous_addresses = [
+        {
+            "house_name": decrypt_pii(pr[0]),
+            "street": decrypt_pii(pr[1]),
+            "city": decrypt_pii(pr[2]),
+            "county": decrypt_pii(pr[3]),
+            "postcode": decrypt_pii(pr[4]),
+            "years_at_address": pr[5],
+            "months_at_address": pr[6],
+        }
+        for pr in prev_rows
+    ]
+
     return {
         "order_number": order_number,
         "applicant": {
@@ -2741,6 +2843,7 @@ def build_finance_provider_payload(cursor, customer_email: str, order_number: st
             "postcode": decrypt_pii(row[10]),
             "years_at_address": row[11],
             "months_at_address": row[12],
+            "previous_addresses": previous_addresses,
         },
         "employment": {
             "type": row[13] or "",
