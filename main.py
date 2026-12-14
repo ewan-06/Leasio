@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, APIRouter, Request, File, Form, UploadFile, Query
+from fastapi import FastAPI, HTTPException, APIRouter, Request, File, Form, UploadFile, Query, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from contextlib import asynccontextmanager
@@ -29,6 +29,92 @@ FRONTEND_URL = os.getenv("FRONTEND_URL", "https://leasio.co.uk")
 PII_ENCRYPTION_KEY = os.getenv("PII_ENCRYPTION_KEY", "").strip()
 
 _fernet = Fernet(PII_ENCRYPTION_KEY.encode("utf-8")) if PII_ENCRYPTION_KEY else None
+
+JWT_SECRET = os.getenv("JWT_SECRET", "").strip() or PII_ENCRYPTION_KEY
+JWT_EXPIRE_HOURS = int(os.getenv("JWT_EXPIRE_HOURS", "168"))  # 7 days
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(segment: str) -> bytes:
+    padding = "=" * (-len(segment) % 4)
+    return base64.urlsafe_b64decode(segment + padding)
+
+
+def _get_jwt_secret_bytes() -> bytes:
+    if not JWT_SECRET:
+        raise HTTPException(status_code=500, detail="Server authentication secret is not configured.")
+    return JWT_SECRET.encode("utf-8")
+
+
+def create_access_token(customer_id: str, email: str) -> str:
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "sub": str(customer_id),
+        "email": normalize_email(email),
+        "iat": now,
+        "exp": now + JWT_EXPIRE_HOURS * 3600,
+    }
+    header_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    payload_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    sig = hmac.new(_get_jwt_secret_bytes(), signing_input, hashlib.sha256).digest()
+    return f"{header_b64}.{payload_b64}.{_b64url_encode(sig)}"
+
+
+def verify_access_token(token: str) -> dict:
+    try:
+        parts = (token or "").strip().split(".")
+        if len(parts) != 3:
+            raise ValueError("Malformed token")
+        header_b64, payload_b64, sig_b64 = parts
+        header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
+        if header.get("alg") != "HS256":
+            raise ValueError("Unsupported algorithm")
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+        expected_sig = hmac.new(_get_jwt_secret_bytes(), signing_input, hashlib.sha256).digest()
+        actual_sig = _b64url_decode(sig_b64)
+        if not hmac.compare_digest(expected_sig, actual_sig):
+            raise ValueError("Invalid signature")
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        if int(payload.get("exp", 0)) < int(time.time()):
+            raise ValueError("Token expired")
+        email = normalize_email(payload.get("email", ""))
+        sub = str(payload.get("sub") or "")
+        if not email or not sub:
+            raise ValueError("Missing claims")
+        return {"customer_id": sub, "email": email}
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired session. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def require_current_user(authorization: Optional[str] = Header(None)) -> dict:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required. Please sign in.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    token = authorization.split(" ", 1)[1].strip()
+    return verify_access_token(token)
+
+
+def require_admin(x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key")) -> None:
+    if not ADMIN_API_KEY:
+        raise HTTPException(status_code=503, detail="Admin API access is not configured.")
+    if not x_admin_key or not hmac.compare_digest(x_admin_key.strip(), ADMIN_API_KEY):
+        raise HTTPException(status_code=403, detail="Forbidden: invalid admin credentials.")
+
 
 
 def encrypt_pii(value: str):
@@ -316,7 +402,7 @@ app.add_middleware(
         "https://www.leasio.co.uk",
         "https://leasio.co.uk",
         "http://localhost:5500",
-        "*",
+        "http://127.0.0.1:5500",
     ],
     allow_credentials=False,
     allow_methods=["*"],
@@ -618,7 +704,6 @@ class RegisterRequest(BaseModel):
     password: str
 
 
-
 @app.post("/api/register")
 def register_customer(request: RegisterRequest):
     try:
@@ -716,9 +801,13 @@ def login_customer(request: LoginRequest):
         decrypted_phone = decrypt_pii(row[4]) or ""
         decrypted_address = decrypt_pii(row[5]) or ""
 
+        access_token = create_access_token(str(row[0]), decrypted_email)
+
         return {
             "success": True,
             "message": "Login successful.",
+            "access_token": access_token,
+            "token_type": "bearer",
             "user": {
                 "customer_id": str(row[0]),
                 "first_name": first_name or "",
@@ -737,7 +826,7 @@ def login_customer(request: LoginRequest):
 
 
 class QuoteRequest(BaseModel):
-    email: str
+    email: Optional[str] = None
     cap_code: str
     make: str
     model: str
@@ -751,12 +840,12 @@ class QuoteRequest(BaseModel):
 
 
 @app.post("/api/save_quote")
-def save_quote(req: QuoteRequest):
+def save_quote(req: QuoteRequest, current_user: dict = Depends(require_current_user)):
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
 
-        user_row = find_customer_by_email(cursor, req.email)
+        user_row = find_customer_by_email(cursor, current_user["email"])
         if not user_row:
             conn.close()
             raise HTTPException(status_code=404, detail="Customer not found.")
@@ -798,17 +887,17 @@ def save_quote(req: QuoteRequest):
 
 
 class DeleteQuoteRequest(BaseModel):
-    email: str
+    email: Optional[str] = None
     quote_id: int
 
 
 @app.get("/api/get_quotes")
-def get_quotes(email: str):
+def get_quotes(email: Optional[str] = None, current_user: dict = Depends(require_current_user)):
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
 
-        user_row = find_customer_by_email(cursor, email)
+        user_row = find_customer_by_email(cursor, current_user["email"])
         if not user_row:
             conn.close()
             return []
@@ -860,12 +949,12 @@ def get_quotes(email: str):
 
 
 @app.post("/api/delete_quote")
-def delete_quote(req: DeleteQuoteRequest):
+def delete_quote(req: DeleteQuoteRequest, current_user: dict = Depends(require_current_user)):
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
 
-        user_row = find_customer_by_email(cursor, req.email)
+        user_row = find_customer_by_email(cursor, current_user["email"])
         if not user_row:
             conn.close()
             raise HTTPException(status_code=404, detail="Customer not found.")
@@ -1149,7 +1238,7 @@ def reset_password(req: ResetPasswordRequest):
         raise HTTPException(status_code=500, detail="Could not reset password.")
 
 class UpdateAccountRequest(BaseModel):
-    current_email: str
+    current_email: Optional[str] = None
     email: Optional[str] = None
     phone: Optional[str] = None
     address: Optional[str] = None
@@ -1160,13 +1249,13 @@ class UpdateAccountRequest(BaseModel):
 
 
 @app.get("/api/account")
-def get_account_details(email: str):
+def get_account_details(email: Optional[str] = None, current_user: dict = Depends(require_current_user)):
     conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
 
-        row = find_customer_by_email(cursor, email)
+        row = find_customer_by_email(cursor, current_user["email"])
         conn.close()
         conn = None
 
@@ -1179,7 +1268,7 @@ def get_account_details(email: str):
                 "customer_id": str(row[0]),
                 "first_name": row[1] or "",
                 "last_name": row[2] or "",
-                "email": decrypt_pii(row[3]) or email.strip(),
+                "email": decrypt_pii(row[3]) or current_user["email"],
                 "phone": decrypt_pii(row[4]) or "",
                 "address": decrypt_pii(row[5]) or "",
             },
@@ -1194,13 +1283,13 @@ def get_account_details(email: str):
 
 
 @app.post("/api/update_account")
-def update_account_details(req: UpdateAccountRequest):
+def update_account_details(req: UpdateAccountRequest, current_user: dict = Depends(require_current_user)):
     conn = None
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
 
-        user_row = find_customer_by_email(cursor, req.current_email)
+        user_row = find_customer_by_email(cursor, current_user["email"])
         if not user_row:
             conn.close()
             raise HTTPException(status_code=404, detail="Customer not found.")
@@ -1298,9 +1387,13 @@ def update_account_details(req: UpdateAccountRequest):
         conn.close()
         conn = None
 
+        refreshed_token = create_access_token(customer_id, next_email)
+
         return {
             "success": True,
             "message": "Account details updated.",
+            "access_token": refreshed_token,
+            "token_type": "bearer",
             "user": {
                 "customer_id": customer_id,
                 "first_name": next_first,
@@ -1679,8 +1772,8 @@ def update_order_step(req: OrderStepUpdateRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/get_orders")
-def get_orders(email: str):
-    target_email = normalize_email(email)
+def get_orders(email: Optional[str] = None, current_user: dict = Depends(require_current_user)):
+    target_email = current_user["email"]
     if not target_email:
         return []
 
@@ -1807,15 +1900,6 @@ def ensure_payment_receipt_for_order(
     if not customer_id:
         return
 
-    else:
-        cursor.execute(
-            "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
-            (email_norm,),
-        )
-        cust_row = cursor.fetchone()
-        if cust_row:
-            customer_id = cust_row[0]
-
     receipt_text = (
         "LEASIO — ORDER PROCESSING FEE RECEIPT\n"
         "====================================\n"
@@ -1847,12 +1931,13 @@ def ensure_payment_receipt_for_order(
 
 @app.post("/api/upload_document")
 async def upload_document(
-    email: str = Form(...),
+    email: str = Form(""),
     doc_type: str = Form("Finance Proof"),
     order_number: str = Form(""),
     file: UploadFile = File(...),
+    current_user: dict = Depends(require_current_user),
 ):
-    email_norm = normalize_email(email)
+    email_norm = current_user["email"]
     if not email_norm:
         raise HTTPException(status_code=400, detail="Customer email is required.")
 
@@ -1923,8 +2008,8 @@ async def upload_document(
 
 
 @app.get("/api/get_documents")
-def get_documents(email: str):
-    email_norm = normalize_email(email)
+def get_documents(email: Optional[str] = None, current_user: dict = Depends(require_current_user)):
+    email_norm = current_user["email"]
     if not email_norm:
         return []
 
@@ -2005,8 +2090,8 @@ def get_documents(email: str):
 
 
 @app.get("/api/download_document/{doc_id}")
-def download_document(doc_id: int, email: str):
-    email_norm = normalize_email(email)
+def download_document(doc_id: int, email: Optional[str] = None, current_user: dict = Depends(require_current_user)):
+    email_norm = current_user["email"]
     if not email_norm:
         raise HTTPException(status_code=400, detail="Email is required.")
 
@@ -2047,12 +2132,16 @@ def download_document(doc_id: int, email: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 class DeleteDocumentRequest(BaseModel):
-    email: str
+    email: Optional[str] = None
     document_id: int
 
 
 @app.get("/api/admin/documents")
-def admin_list_documents(email: str = Query(""), order_number: str = Query("")):
+def admin_list_documents(
+    email: str = Query(""),
+    order_number: str = Query(""),
+    _: None = Depends(require_admin),
+):
     email_filter = normalize_email(email)
     order_filter = (order_number or "").strip()
 
@@ -2114,7 +2203,11 @@ def admin_list_documents(email: str = Query(""), order_number: str = Query("")):
 
 
 @app.get("/api/admin/download_document/{doc_id}")
-def admin_download_document(doc_id: int, inline: bool = Query(False)):
+def admin_download_document(
+    doc_id: int,
+    inline: bool = Query(False),
+    _: None = Depends(require_admin),
+):
     conn = None
     try:
         conn = get_db_connection()
@@ -2154,8 +2247,8 @@ def admin_download_document(doc_id: int, inline: bool = Query(False)):
 
 
 @app.post("/api/delete_document")
-def delete_document(req: DeleteDocumentRequest):
-    email_norm = normalize_email(req.email)
+def delete_document(req: DeleteDocumentRequest, current_user: dict = Depends(require_current_user)):
+    email_norm = current_user["email"]
     if not email_norm or not req.document_id:
         raise HTTPException(status_code=400, detail="Email and document_id are required.")
 
@@ -2201,9 +2294,6 @@ def delete_document(req: DeleteDocumentRequest):
             conn.close()
         print(f"Delete Document Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-
-import json
-import requests
 
 HUBSPOT_ACCESS_TOKEN = os.getenv("HUBSPOT_ACCESS_TOKEN", "").strip()
 HUBSPOT_DEAL_ORDER_PROPERTY = os.getenv("HUBSPOT_DEAL_ORDER_PROPERTY", "").strip()
@@ -2864,28 +2954,3 @@ def build_finance_provider_payload(cursor, customer_email: str, order_number: st
             "billing_postcode": decrypt_pii(row[26]),
         },
     }
-
-@app.get("/api/sort_code_lookup")
-def sort_code_lookup(sort_code: str):
-    digits = re.sub(r"\D", "", sort_code or "")
-    if len(digits) != 6:
-        return {"bank_name": None, "domain": None}
-
-    api_key = os.getenv("API_NINJAS_KEY", "").strip()
-    if not api_key:
-        return {"bank_name": None, "domain": None}
-
-    try:
-        resp = requests.get(
-            "https://api.api-ninjas.com/v1/sortcode",
-            params={"sort_code": digits},
-            headers={"X-Api-Key": api_key},
-            timeout=4,
-        )
-        if not resp.ok:
-            return {"bank_name": None, "domain": None}
-        data = resp.json()
-        bank_name = (data.get("bank_name") or "").strip() if isinstance(data, dict) else ""
-        return {"bank_name": bank_name or None, "domain": None}
-    except Exception:
-        return {"bank_name": None, "domain": None}
