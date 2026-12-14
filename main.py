@@ -609,13 +609,14 @@ async def get_vehicle(cap_code: str):
         return {"error": str(e)}
 
 class RegisterRequest(BaseModel):
-    title: str
+    title: Optional[str] = ""
     first_name: str
     last_name: str
     email: str
     phone: str
     address: str
     password: str
+
 
 
 @app.post("/api/register")
