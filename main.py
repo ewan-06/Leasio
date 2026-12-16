@@ -3144,6 +3144,491 @@ def send_order_verification_code(req: SendCodeRequest):
         raise HTTPException(status_code=500, detail=f"Could not send verification code: {str(e)}")
 
 
+def build_saved_details_preview(cursor, customer_id: str) -> dict:
+    """Builds a privacy-safe masked preview of all 4 sections from dbo.Customers + dbo.CustomerDetails."""
+    cursor.execute(
+        """
+        SELECT TOP 1 Title, FirstName, LastName, Phone
+        FROM dbo.Customers
+        WHERE CAST(CustomerID AS VARCHAR(36)) = %s
+        """,
+        (customer_id,),
+    )
+    cust_row = cursor.fetchone()
+    saved_title = (cust_row[0] or "") if cust_row else ""
+    saved_first = (cust_row[1] or "") if cust_row else ""
+    saved_last = (cust_row[2] or "") if cust_row else ""
+    saved_phone_bin = cust_row[3] if cust_row else None
+
+    cursor.execute(
+        """
+        SELECT
+            DateOfBirth,
+            HouseName, StreetAddress, City, County, PostCode,
+            YearsAtAdd, MonthsAtAdd,
+            EmploymentType, EmpRole, EmpSubRole, Degree, GraduationDate, AnnualIncome,
+            AccountName, AccountNum, SortCode,
+            BillingHouseName, BillingStreetAddress, BillingCity, BillingPostCode,
+            UpdatedAt
+        FROM dbo.CustomerDetails
+        WHERE CAST(CustomerID AS VARCHAR(36)) = %s
+        """,
+        (customer_id,),
+    )
+    details_row = cursor.fetchone()
+
+    cursor.execute(
+        """
+        SELECT HouseName, StreetAddress, City, PostCode, YearsAtAdd, MonthsAtAdd
+        FROM dbo.CustomerPreviousAddresses
+        WHERE CAST(CustomerID AS VARCHAR(36)) = %s
+        ORDER BY SequenceOrder ASC
+        """,
+        (customer_id,),
+    )
+    prev_rows = cursor.fetchall() or []
+
+    name_preview = mask_name(saved_first, saved_last, saved_title)
+    phone_preview = mask_phone(decrypt_pii(saved_phone_bin)) if saved_phone_bin else ""
+    dob_preview = ""
+    address_preview = "Not set"
+    billing_preview = ""
+    employment_preview = ""
+    income_preview = ""
+    bank_name = ""
+    bank_domain = ""
+    account_last3 = ""
+    account_holder_initials = ""
+    bank_preview = ""
+    has_complete_details = False
+
+    duration_info = compute_adjusted_address_duration(0, 0, None)
+    previous_addresses_preview = []
+    previous_addresses_total_months = 0
+    previous_addresses_cleared_note = ""
+
+    if details_row:
+        dob_s = decrypt_pii(details_row[0])
+        house_s = decrypt_pii(details_row[1])
+        street_s = decrypt_pii(details_row[2])
+        city_s = decrypt_pii(details_row[3])
+        postcode_s = decrypt_pii(details_row[5])
+        saved_years = details_row[6]
+        saved_months = details_row[7]
+
+        emp_type_s = (details_row[8] or "").strip()
+        emp_role_s = (details_row[9] or "").strip()
+        emp_sub_role_s = (details_row[10] or "").strip()
+        degree_s = (details_row[11] or "").strip()
+        grad_year = details_row[12]
+        income_s = decrypt_pii(details_row[13])
+
+        acct_name_s = decrypt_pii(details_row[14])
+        acct_num_s = decrypt_pii(details_row[15])
+        sort_code_s = decrypt_pii(details_row[16])
+
+        bill_house_s = decrypt_pii(details_row[17])
+        bill_street_s = decrypt_pii(details_row[18])
+        bill_city_s = decrypt_pii(details_row[19])
+        bill_postcode_s = decrypt_pii(details_row[20])
+        updated_at = details_row[21]
+
+        dob_preview = mask_dob(dob_s)
+
+        joined_addr = ", ".join(p for p in (house_s, street_s, city_s, postcode_s) if p)
+        if joined_addr:
+            address_preview = mask_address(joined_addr)
+
+        ref_dt = get_customer_reference_dt(cursor, customer_id, updated_at)
+        duration_info = compute_adjusted_address_duration(saved_years, saved_months, ref_dt)
+
+        for pr in prev_rows:
+            p_addr = ", ".join(
+                p for p in (decrypt_pii(pr[0]), decrypt_pii(pr[1]), decrypt_pii(pr[2]), decrypt_pii(pr[3])) if p
+            )
+            p_yrs = max(0, int(pr[4] or 0))
+            p_mos = max(0, min(11, int(pr[5] or 0)))
+            previous_addresses_total_months += p_yrs * 12 + p_mos
+            previous_addresses_preview.append({
+                "address": mask_address(p_addr) if p_addr else "Saved previous address",
+                "duration": format_duration_text(p_yrs, p_mos),
+            })
+
+        if duration_info["adjusted_total_months"] >= 36 and len(previous_addresses_preview) > 0:
+            previous_addresses_cleared_note = (
+                "3+ years now covered at your current address — previous addresses are no longer required."
+            )
+            previous_addresses_preview = []
+
+        if emp_type_s:
+            if emp_type_s.lower() == "student":
+                stud_bits = [emp_type_s]
+                if degree_s:
+                    stud_bits.append(degree_s)
+                if grad_year:
+                    stud_bits.append(f"Class of {grad_year}")
+                employment_preview = " · ".join(stud_bits)
+            else:
+                emp_bits = [emp_type_s]
+                if emp_role_s:
+                    role_txt = f"{emp_role_s} ({emp_sub_role_s})" if emp_sub_role_s else emp_role_s
+                    emp_bits.append(role_txt)
+                employment_preview = " · ".join(emp_bits)
+
+        income_preview = mask_income(income_s)
+
+        bank_match = lookup_uk_bank_from_sort_code(sort_code_s)
+        if bank_match:
+            bank_name = bank_match["name"]
+            bank_domain = bank_match["domain"]
+        elif sort_code_s:
+            bank_name = "UK Bank Account"
+
+        account_last3 = mask_last3(acct_num_s)
+        account_holder_initials = mask_initials(acct_name_s)
+
+        bank_parts = []
+        if bank_name:
+            bank_parts.append(bank_name)
+        if account_last3:
+            bank_parts.append(f"ending {account_last3}")
+        bank_preview = " ".join(bank_parts)
+
+        joined_bill = ", ".join(p for p in (bill_house_s, bill_street_s, bill_city_s, bill_postcode_s) if p)
+        if joined_bill:
+            same_postcode = (
+                postcode_s and bill_postcode_s
+                and postcode_s.replace(" ", "").upper() == bill_postcode_s.replace(" ", "").upper()
+                and street_s.strip().lower() == bill_street_s.strip().lower()
+            )
+            billing_preview = "Same as home address" if same_postcode else mask_address(joined_bill)
+
+        has_complete_details = bool(
+            street_s and postcode_s and emp_type_s and acct_name_s and acct_num_s and sort_code_s
+        )
+
+    return {
+        "has_complete_details": has_complete_details,
+        "name_preview": name_preview,
+        "phone_preview": phone_preview,
+        "address_preview": address_preview,
+        "bank_preview": bank_preview,
+        "preview": {
+            "name": name_preview,
+            "phone": phone_preview,
+            "dob": dob_preview,
+            "address": address_preview,
+            "time_at_address": duration_info["adjusted_label"],
+            "saved_time_at_address": duration_info["saved_label"],
+            "elapsed_months": duration_info["elapsed_months"],
+            "adjusted_years": duration_info["adjusted_years"],
+            "adjusted_months": duration_info["adjusted_months"],
+            "previous_addresses": previous_addresses_preview,
+            "previous_addresses_total_months": previous_addresses_total_months,
+            "previous_addresses_cleared_note": previous_addresses_cleared_note,
+            "employment": employment_preview,
+            "income": income_preview,
+            "bank_name": bank_name,
+            "bank_domain": bank_domain,
+            "account_last3": account_last3,
+            "account_holder_initials": account_holder_initials,
+            "billing_address": billing_preview,
+        },
+    }
+
+
+class UpdateSavedSectionRequest(BaseModel):
+    email: str
+    verification_token: str
+    section: str  # "personal" | "address" | "employment" | "bank"
+
+    # Personal
+    title: Optional[str] = None
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    phone: Optional[str] = None
+    date_of_birth: Optional[str] = None
+
+    # Address
+    house_name: Optional[str] = None
+    street_address: Optional[str] = None
+    city: Optional[str] = None
+    county: Optional[str] = None
+    post_code: Optional[str] = None
+    years_at_add: Optional[int] = None
+    months_at_add: Optional[int] = None
+    previous_addresses: Optional[list[PreviousAddressItem]] = None
+
+    # Employment
+    employment_type: Optional[str] = None
+    emp_role: Optional[str] = None
+    emp_sub_role: Optional[str] = None
+    degree: Optional[str] = None
+    graduation_date: Optional[int] = None
+    annual_income: Optional[int] = None
+
+    # Bank & Billing
+    account_name: Optional[str] = None
+    account_num: Optional[str] = None
+    sort_code: Optional[str] = None
+    billing_house_name: Optional[str] = None
+    billing_street_address: Optional[str] = None
+    billing_city: Optional[str] = None
+    billing_county: Optional[str] = None
+    billing_post_code: Optional[str] = None
+
+
+@app.post("/api/orders/update-saved-section")
+def update_saved_section(req: UpdateSavedSectionRequest):
+    section = (req.section or "").strip().lower()
+    if section not in {"personal", "address", "employment", "bank"}:
+        raise HTTPException(status_code=400, detail="Invalid section. Must be personal, address, employment, or bank.")
+
+    email_clean = normalize_email(req.email)
+    if not email_clean:
+        raise HTTPException(status_code=400, detail="Email is required.")
+    email_hash = hash_value(email_clean)
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute(
+            "SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)) FROM dbo.Customers WHERE LOWER(LTRIM(RTRIM(Email))) = %s",
+            (email_clean,),
+        )
+        cust_row = cursor.fetchone()
+        if not cust_row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Customer record not found.")
+
+        customer_id = cust_row[0]
+
+        if not verify_verification_token(req.verification_token, customer_id, email_hash):
+            conn.close()
+            raise HTTPException(
+                status_code=403,
+                detail="Your verification session expired. Please request a new 6-digit code.",
+            )
+
+        # Ensure CustomerDetails row exists
+        cursor.execute(
+            "SELECT 1 FROM dbo.CustomerDetails WHERE CAST(CustomerID AS VARCHAR(36)) = %s",
+            (customer_id,),
+        )
+        if not cursor.fetchone():
+            cursor.execute(
+                "INSERT INTO dbo.CustomerDetails (CustomerID) VALUES (CAST(%s AS UNIQUEIDENTIFIER))",
+                (customer_id,),
+            )
+
+        if section == "personal":
+            cust_updates = []
+            cust_params = []
+            for col, val, is_bin in (
+                ("Title", _clean_str(req.title, 10), False),
+                ("FirstName", _clean_str(req.first_name, 100), False),
+                ("LastName", _clean_str(req.last_name, 100), False),
+                ("Phone", encrypt_optional_pii(_clean_str(req.phone, 25)), True),
+            ):
+                if val is not None:
+                    cust_updates.append(f"{col} = CONVERT(VARBINARY(MAX), %s)" if is_bin else f"{col} = %s")
+                    cust_params.append(val)
+
+            if cust_updates:
+                cust_params.append(customer_id)
+                cursor.execute(
+                    f"UPDATE dbo.Customers SET {', '.join(cust_updates)} WHERE CAST(CustomerID AS VARCHAR(36)) = %s",
+                    tuple(cust_params),
+                )
+
+            dob_clean = _clean_date(req.date_of_birth)
+            if dob_clean:
+                cursor.execute(
+                    """
+                    UPDATE dbo.CustomerDetails
+                    SET DateOfBirth = CONVERT(VARBINARY(MAX), %s)
+                    WHERE CAST(CustomerID AS VARCHAR(36)) = %s
+                    """,
+                    (encrypt_pii(dob_clean), customer_id),
+                )
+
+        elif section == "address":
+            yrs = _clean_int(req.years_at_add, 0, 99)
+            mos = _clean_int(req.months_at_add, 0, 11)
+            if yrs is None or mos is None:
+                conn.close()
+                raise HTTPException(status_code=400, detail="Please enter years and months at your current address.")
+
+            prev_items = req.previous_addresses or []
+            total_months = yrs * 12 + mos + sum(
+                ((_clean_int(a.years_at_add, 0, 99) or 0) * 12 + (_clean_int(a.months_at_add, 0, 11) or 0))
+                for a in prev_items
+            )
+            if total_months < 36:
+                conn.close()
+                raise HTTPException(
+                    status_code=400,
+                    detail="Please provide at least 3 years of address history.",
+                )
+
+            addr_fields = [
+                ("HouseName", encrypt_optional_pii(_clean_str(req.house_name, 50)), True),
+                ("StreetAddress", encrypt_optional_pii(_clean_str(req.street_address, 100)), True),
+                ("City", encrypt_optional_pii(_clean_str(req.city, 50)), True),
+                ("County", encrypt_optional_pii(_clean_str(req.county, 50)), True),
+                ("PostCode", encrypt_optional_pii(_clean_str((req.post_code or "").upper(), 12)), True),
+                ("YearsAtAdd", yrs, False),
+                ("MonthsAtAdd", mos, False),
+            ]
+            updates = []
+            params = []
+            for col, val, is_bin in addr_fields:
+                if val is not None:
+                    updates.append(f"{col} = CONVERT(VARBINARY(MAX), %s)" if is_bin else f"{col} = %s")
+                    params.append(val)
+            updates.append("UpdatedAt = SYSDATETIME()")
+            params.append(customer_id)
+            cursor.execute(
+                f"UPDATE dbo.CustomerDetails SET {', '.join(updates)} WHERE CAST(CustomerID AS VARCHAR(36)) = %s",
+                tuple(params),
+            )
+
+            cursor.execute(
+                "DELETE FROM dbo.CustomerPreviousAddresses WHERE CAST(CustomerID AS VARCHAR(36)) = %s",
+                (customer_id,),
+            )
+            if yrs * 12 + mos < 36:
+                for idx, addr in enumerate(prev_items, start=1):
+                    house_enc = encrypt_optional_pii(_clean_str(addr.house_name, 50))
+                    street_enc = encrypt_optional_pii(_clean_str(addr.street_address, 100))
+                    city_enc = encrypt_optional_pii(_clean_str(addr.city, 50))
+                    county_enc = encrypt_optional_pii(_clean_str(addr.county, 50))
+                    postcode_enc = encrypt_optional_pii(_clean_str((addr.post_code or "").upper(), 12))
+                    yrs_val = _clean_int(addr.years_at_add, 0, 99) or 0
+                    mos_val = _clean_int(addr.months_at_add, 0, 11) or 0
+                    if not any((house_enc, street_enc, city_enc, postcode_enc)):
+                        continue
+                    cursor.execute(
+                        """
+                        INSERT INTO dbo.CustomerPreviousAddresses (
+                            CustomerID, SequenceOrder,
+                            HouseName, StreetAddress, City, County, PostCode,
+                            YearsAtAdd, MonthsAtAdd
+                        )
+                        VALUES (
+                            CAST(%s AS UNIQUEIDENTIFIER), %s,
+                            CONVERT(VARBINARY(MAX), %s),
+                            CONVERT(VARBINARY(MAX), %s),
+                            CONVERT(VARBINARY(MAX), %s),
+                            CONVERT(VARBINARY(MAX), %s),
+                            CONVERT(VARBINARY(MAX), %s),
+                            %s, %s
+                        )
+                        """,
+                        (customer_id, idx, house_enc, street_enc, city_enc, county_enc, postcode_enc, yrs_val, mos_val),
+                    )
+
+        elif section == "employment":
+            emp_type = _clean_str(req.employment_type, 50)
+            if not emp_type:
+                conn.close()
+                raise HTTPException(status_code=400, detail="Employment type is required.")
+
+            emp_low = emp_type.lower()
+            is_employed = emp_low in {"full-time", "part-time", "self-employed"}
+            is_student = emp_low == "student"
+
+            emp_role = _clean_str(req.emp_role, 50) if is_employed else None
+            emp_sub_role = _clean_str(req.emp_sub_role, 100) if is_employed else None
+            degree = _clean_str(req.degree, 100) if is_student else None
+            grad_date = _clean_int(req.graduation_date, 1900, 2100) if is_student else None
+            income_clean = _clean_int(req.annual_income, 0, 2_000_000_000)
+
+            cursor.execute(
+                """
+                UPDATE dbo.CustomerDetails
+                SET EmploymentType = %s,
+                    EmpRole = %s,
+                    EmpSubRole = %s,
+                    Degree = %s,
+                    GraduationDate = %s,
+                    AnnualIncome = CASE WHEN %s IS NOT NULL THEN CONVERT(VARBINARY(MAX), %s) ELSE AnnualIncome END
+                WHERE CAST(CustomerID AS VARCHAR(36)) = %s
+                """,
+                (
+                    emp_type,
+                    emp_role,
+                    emp_sub_role,
+                    degree,
+                    grad_date,
+                    str(income_clean) if income_clean is not None else None,
+                    encrypt_pii(str(income_clean)) if income_clean is not None else None,
+                    customer_id,
+                ),
+            )
+
+        elif section == "bank":
+            acct_name = _clean_str(req.account_name, 100)
+            acct_num_clean = _clean_str(re.sub(r"\D", "", req.account_num or ""), 20)
+            sort_code_clean = _clean_str(re.sub(r"\D", "", req.sort_code or ""), 10)
+            if not acct_name or not acct_num_clean or len(acct_num_clean) < 8 or not sort_code_clean or len(sort_code_clean) != 6:
+                conn.close()
+                raise HTTPException(
+                    status_code=400,
+                    detail="Please enter a valid account holder name, 8-10 digit account number, and 6-digit sort code.",
+                )
+
+            bank_fields = [
+                ("AccountName", encrypt_optional_pii(acct_name), True),
+                ("AccountNum", encrypt_optional_pii(acct_num_clean), True),
+                ("SortCode", encrypt_optional_pii(sort_code_clean), True),
+                ("BillingHouseName", encrypt_optional_pii(_clean_str(req.billing_house_name, 50)), True),
+                ("BillingStreetAddress", encrypt_optional_pii(_clean_str(req.billing_street_address, 100)), True),
+                ("BillingCity", encrypt_optional_pii(_clean_str(req.billing_city, 50)), True),
+                ("BillingCounty", encrypt_optional_pii(_clean_str(req.billing_county, 50)), True),
+                ("BillingPostCode", encrypt_optional_pii(_clean_str((req.billing_post_code or "").upper(), 12)), True),
+            ]
+            updates = []
+            params = []
+            for col, val, is_bin in bank_fields:
+                if val is not None:
+                    updates.append(f"{col} = CONVERT(VARBINARY(MAX), %s)" if is_bin else f"{col} = %s")
+                    params.append(val)
+            if updates:
+                params.append(customer_id)
+                cursor.execute(
+                    f"UPDATE dbo.CustomerDetails SET {', '.join(updates)} WHERE CAST(CustomerID AS VARCHAR(36)) = %s",
+                    tuple(params),
+                )
+
+        # Build refreshed masked preview for immediate return to "Confirm your saved details"
+        preview_payload = build_saved_details_preview(cursor, customer_id)
+
+        conn.commit()
+        conn.close()
+        conn = None
+
+        return {
+            "success": True,
+            "section": section,
+            "customer_id": customer_id,
+            **preview_payload,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            conn.close()
+        print(f"Update Saved Section Error ({section}): {e}")
+        raise HTTPException(status_code=500, detail=f"Could not update {section} details: {str(e)}")
+
+
 @app.post("/api/orders/verify-code")
 def verify_order_code(req: VerifyCodeRequest):
     conn = None
@@ -3160,7 +3645,7 @@ def verify_order_code(req: VerifyCodeRequest):
 
         cursor.execute(
             """
-            SELECT TOP 1 CAST(CustomerID AS VARCHAR(36)), Title, FirstName, LastName, Phone
+            SELECT TOP 1 CAST(CustomerID AS VARCHAR(36))
             FROM dbo.Customers
             WHERE LOWER(LTRIM(RTRIM(Email))) = %s
             """,
@@ -3171,7 +3656,7 @@ def verify_order_code(req: VerifyCodeRequest):
             conn.close()
             raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
 
-        customer_id, saved_title, saved_first, saved_last, saved_phone_bin = cust_row
+        customer_id = cust_row[0]
 
         cursor.execute(
             """
@@ -3207,152 +3692,7 @@ def verify_order_code(req: VerifyCodeRequest):
 
         cursor.execute("UPDATE dbo.EmailVerificationCodes SET Used = 1 WHERE CodeID = %s", (code_id,))
 
-        # Fetch full saved details to build a rich masked preview (zero raw PII leaves the server)
-        cursor.execute(
-            """
-            SELECT
-                DateOfBirth,
-                HouseName, StreetAddress, City, County, PostCode,
-                YearsAtAdd, MonthsAtAdd,
-                EmploymentType, EmpRole, EmpSubRole, Degree, GraduationDate, AnnualIncome,
-                AccountName, AccountNum, SortCode,
-                BillingHouseName, BillingStreetAddress, BillingCity, BillingPostCode,
-                UpdatedAt
-            FROM dbo.CustomerDetails
-            WHERE CAST(CustomerID AS VARCHAR(36)) = %s
-            """,
-            (customer_id,),
-        )
-        details_row = cursor.fetchone()
-
-        cursor.execute(
-            """
-            SELECT HouseName, StreetAddress, City, PostCode, YearsAtAdd, MonthsAtAdd
-            FROM dbo.CustomerPreviousAddresses
-            WHERE CAST(CustomerID AS VARCHAR(36)) = %s
-            ORDER BY SequenceOrder ASC
-            """,
-            (customer_id,),
-        )
-        prev_rows = cursor.fetchall() or []
-
-        name_preview = mask_name(saved_first or "", saved_last or "", saved_title or "")
-        phone_preview = mask_phone(decrypt_pii(saved_phone_bin)) if saved_phone_bin else ""
-        dob_preview = ""
-        address_preview = "Saved address on file"
-        billing_preview = ""
-        employment_preview = ""
-        income_preview = ""
-        bank_name = ""
-        bank_domain = ""
-        account_last3 = ""
-        account_holder_initials = ""
-        bank_preview = ""
-        has_complete_details = False
-
-        duration_info = compute_adjusted_address_duration(0, 0, None)
-        previous_addresses_preview = []
-        previous_addresses_total_months = 0
-        previous_addresses_cleared_note = ""
-
-        if details_row:
-            dob_s = decrypt_pii(details_row[0])
-            house_s = decrypt_pii(details_row[1])
-            street_s = decrypt_pii(details_row[2])
-            city_s = decrypt_pii(details_row[3])
-            postcode_s = decrypt_pii(details_row[5])
-            saved_years = details_row[6]
-            saved_months = details_row[7]
-
-            emp_type_s = (details_row[8] or "").strip()
-            emp_role_s = (details_row[9] or "").strip()
-            emp_sub_role_s = (details_row[10] or "").strip()
-            degree_s = (details_row[11] or "").strip()
-            grad_year = details_row[12]
-            income_s = decrypt_pii(details_row[13])
-
-            acct_name_s = decrypt_pii(details_row[14])
-            acct_num_s = decrypt_pii(details_row[15])
-            sort_code_s = decrypt_pii(details_row[16])
-
-            bill_house_s = decrypt_pii(details_row[17])
-            bill_street_s = decrypt_pii(details_row[18])
-            bill_city_s = decrypt_pii(details_row[19])
-            bill_postcode_s = decrypt_pii(details_row[20])
-            updated_at = details_row[21]
-
-            dob_preview = mask_dob(dob_s)
-
-            joined_addr = ", ".join(p for p in (house_s, street_s, city_s, postcode_s) if p)
-            if joined_addr:
-                address_preview = mask_address(joined_addr)
-
-            ref_dt = get_customer_reference_dt(cursor, customer_id, updated_at)
-            duration_info = compute_adjusted_address_duration(saved_years, saved_months, ref_dt)
-
-            for pr in prev_rows:
-                p_addr = ", ".join(p for p in (decrypt_pii(pr[0]), decrypt_pii(pr[1]), decrypt_pii(pr[2]), decrypt_pii(pr[3])) if p)
-                p_yrs = max(0, int(pr[4] or 0))
-                p_mos = max(0, min(11, int(pr[5] or 0)))
-                previous_addresses_total_months += p_yrs * 12 + p_mos
-                previous_addresses_preview.append({
-                    "address": mask_address(p_addr) if p_addr else "Saved previous address",
-                    "duration": format_duration_text(p_yrs, p_mos),
-                })
-
-            if duration_info["adjusted_total_months"] >= 36 and len(previous_addresses_preview) > 0:
-                previous_addresses_cleared_note = "3+ years now covered at your current address — previous addresses are no longer required."
-                previous_addresses_preview = []
-
-            # Employment summary
-            if emp_type_s:
-                if emp_type_s.lower() == "student":
-                    stud_bits = [emp_type_s]
-                    if degree_s:
-                        stud_bits.append(degree_s)
-                    if grad_year:
-                        stud_bits.append(f"Graduating in {grad_year}")
-                    employment_preview = " · ".join(stud_bits)
-                else:
-                    emp_bits = [emp_type_s]
-                    if emp_role_s:
-                        role_txt = f"{emp_role_s} ({emp_sub_role_s})" if emp_sub_role_s else emp_role_s
-                        emp_bits.append(role_txt)
-                    employment_preview = " · ".join(emp_bits)
-
-            income_preview = mask_income(income_s)
-
-            # Bank details (sort code bank checker + last 3 digits + initials like A... A...)
-            bank_match = lookup_uk_bank_from_sort_code(sort_code_s)
-            if bank_match:
-                bank_name = bank_match["name"]
-                bank_domain = bank_match["domain"]
-            elif sort_code_s:
-                bank_name = "UK Bank Account"
-
-            account_last3 = mask_last3(acct_num_s)
-            account_holder_initials = mask_initials(acct_name_s)
-
-            bank_parts = []
-            if bank_name:
-                bank_parts.append(bank_name)
-            if account_last3:
-                bank_parts.append(f"ending {account_last3}")
-            bank_preview = " ".join(bank_parts)
-
-            # Billing address comparison
-            joined_bill = ", ".join(p for p in (bill_house_s, bill_street_s, bill_city_s, bill_postcode_s) if p)
-            if joined_bill:
-                same_postcode = (
-                    postcode_s and bill_postcode_s
-                    and postcode_s.replace(" ", "").upper() == bill_postcode_s.replace(" ", "").upper()
-                    and street_s.strip().lower() == bill_street_s.strip().lower()
-                )
-                billing_preview = "Same as home address" if same_postcode else mask_address(joined_bill)
-
-            has_complete_details = bool(
-                street_s and postcode_s and emp_type_s and acct_name_s and acct_num_s and sort_code_s
-            )
+        preview_payload = build_saved_details_preview(cursor, customer_id)
 
         conn.commit()
         conn.close()
@@ -3362,32 +3702,7 @@ def verify_order_code(req: VerifyCodeRequest):
             "success": True,
             "customer_id": customer_id,
             "verification_token": token,
-            "has_complete_details": has_complete_details,
-            "name_preview": name_preview,
-            "phone_preview": phone_preview,
-            "address_preview": address_preview,
-            "bank_preview": bank_preview,
-            "preview": {
-                "name": name_preview,
-                "phone": phone_preview,
-                "dob": dob_preview,
-                "address": address_preview,
-                "time_at_address": duration_info["adjusted_label"],
-                "saved_time_at_address": duration_info["saved_label"],
-                "elapsed_months": duration_info["elapsed_months"],
-                "adjusted_years": duration_info["adjusted_years"],
-                "adjusted_months": duration_info["adjusted_months"],
-                "previous_addresses": previous_addresses_preview,
-                "previous_addresses_total_months": previous_addresses_total_months,
-                "previous_addresses_cleared_note": previous_addresses_cleared_note,
-                "employment": employment_preview,
-                "income": income_preview,
-                "bank_name": bank_name,
-                "bank_domain": bank_domain,
-                "account_last3": account_last3,
-                "account_holder_initials": account_holder_initials,
-                "billing_address": billing_preview,
-            },
+            **preview_payload,
         }
     except HTTPException:
         raise
