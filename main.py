@@ -3094,83 +3094,73 @@ def create_order(req: OrderCreateRequest):
             # Mint a verification token so this new customer can complete Steps 1-3 via /api/sync_customer_order_step
             issued_token = create_verification_token(customer_id, email_hash)
 
-        # 3. Insert the Order linked to that single CustomerID
-        row = None
-        for _ in range(5):
-            order_number = generate_order_number()
-            cursor.execute("SAVE TRANSACTION before_order_insert")
-            try:
-                cursor.execute(
-                    """
-                    INSERT INTO dbo.Orders (
-                        CustomerID,
-                        OrderNumber,
-                        CAP_Code,
-                        VehicleName,
-                        VehicleType,
-                        CustomerType,
-                        LeaseTerm,
-                        AnnualMileage,
-                        InitialMonths,
-                        MonthlyPriceGBP,
-                        TotalInitialGBP,
-                        VatStatus,
-                        Colour,
-                        Maintenance,
-                        Extras,
-                        FirstName,
-                        LastName,
-                        EmailEncrypted,
-                        PhoneEncrypted,
-                        AddressEncrypted,
-                        PaymentStatus,
-                        CurrentStep
-                    )
-                    OUTPUT INSERTED.OrderID, INSERTED.OrderNumber
-                    VALUES (
-                        CAST(%s AS UNIQUEIDENTIFIER),
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        CONVERT(VARBINARY(MAX), %s),
-                        CONVERT(VARBINARY(MAX), %s),
-                        CONVERT(VARBINARY(MAX), %s),
-                        'pending_payment',
-                        %s
-                    )
-                    """,
-                    (
-                        customer_id,
-                        order_number,
-                        req.cap_code.strip(),
-                        req.vehicle_name.strip() or "Selected Vehicle",
-                        (req.vehicle_type or "car").strip()[:20],
-                        (req.customer_type or "Personal").strip()[:20],
-                        req.term,
-                        req.mileage,
-                        int(req.initial_months or 1),
-                        float(req.monthly_price_gbp or 0),
-                        float(req.total_initial_gbp or 0),
-                        (req.vat_status or "inc VAT").strip()[:20],
-                        req.colour,
-                        req.maintenance,
-                        req.extras,
-                        (req.first_name or "").strip()[:100] or "Guest",
-                        (req.last_name or "").strip()[:100] or "Customer",
-                        encrypt_pii(email_clean),
-                        order_phone_enc,
-                        order_address_enc,
-                        order_step,
-                    ),
-                )
-                row = cursor.fetchone()
-                break
-            except pymssql.IntegrityError:
-                cursor.execute("ROLLBACK TRANSACTION before_order_insert")
-                continue
+                # 3. Insert the Order linked to that single CustomerID
+        # OrderNumber is a PERSISTED computed column in SQL Server, so omit it from INSERT
+        cursor.execute(
+            """
+            INSERT INTO dbo.Orders (
+                CustomerID,
+                CAP_Code,
+                VehicleName,
+                VehicleType,
+                CustomerType,
+                LeaseTerm,
+                AnnualMileage,
+                InitialMonths,
+                MonthlyPriceGBP,
+                TotalInitialGBP,
+                VatStatus,
+                Colour,
+                Maintenance,
+                Extras,
+                FirstName,
+                LastName,
+                EmailEncrypted,
+                PhoneEncrypted,
+                AddressEncrypted,
+                PaymentStatus,
+                CurrentStep
+            )
+            OUTPUT INSERTED.OrderID, INSERTED.OrderNumber
+            VALUES (
+                CAST(%s AS UNIQUEIDENTIFIER),
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                CONVERT(VARBINARY(MAX), %s),
+                CONVERT(VARBINARY(MAX), %s),
+                CONVERT(VARBINARY(MAX), %s),
+                'pending_payment',
+                %s
+            )
+            """,
+            (
+                customer_id,
+                req.cap_code.strip(),
+                req.vehicle_name.strip() or "Selected Vehicle",
+                (req.vehicle_type or "car").strip()[:20],
+                (req.customer_type or "Personal").strip()[:20],
+                req.term,
+                req.mileage,
+                int(req.initial_months or 1),
+                float(req.monthly_price_gbp or 0),
+                float(req.total_initial_gbp or 0),
+                (req.vat_status or "inc VAT").strip()[:20],
+                req.colour,
+                req.maintenance,
+                req.extras,
+                (req.first_name or "").strip()[:100] or "Guest",
+                (req.last_name or "").strip()[:100] or "Customer",
+                encrypt_pii(email_clean),
+                order_phone_enc,
+                order_address_enc,
+                order_step,
+            ),
+        )
+        row = cursor.fetchone()
 
         if not row:
             conn.rollback()
             conn.close()
-            raise HTTPException(status_code=500, detail="Could not generate a unique order number.")
+            raise HTTPException(status_code=500, detail="Could not create order.")
 
         conn.commit()
         conn.close()
