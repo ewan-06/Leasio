@@ -3311,7 +3311,7 @@ def verify_order_code(req: VerifyCodeRequest):
                     if degree_s:
                         stud_bits.append(degree_s)
                     if grad_year:
-                        stud_bits.append(f"Class of {grad_year}")
+                        stud_bits.append(f"Graduating in {grad_year}")
                     employment_preview = " · ".join(stud_bits)
                 else:
                     emp_bits = [emp_type_s]
