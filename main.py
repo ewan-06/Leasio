@@ -21,6 +21,7 @@ import bcrypt
 import requests
 import re
 import json
+import hmac
 
 EMAIL_API_KEY = os.getenv("EMAIL_API_KEY", "")
 NOREPLY_FROM = os.getenv("NOREPLY_FROM_EMAIL", "Leasio <noreply@leasio.co.uk>")
@@ -1616,102 +1617,6 @@ def generate_order_number() -> str:
     # Generates a random 9-digit number (1,000,000,000 to 9,999,999,999)
     return f"ORD-{secrets.randbelow(9_000_000_000) + 1_000_000_000}"
 
-
-@app.post("/api/orders")
-def create_order(req: OrderCreateRequest):
-    conn = None
-    try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-
-        row = None
-        for _ in range(5):
-            order_number = generate_order_number()
-            try:
-                cursor.execute(
-                    """
-                    INSERT INTO dbo.Orders (
-                        OrderNumber,
-                        CAP_Code,
-                        VehicleName,
-                        VehicleType,
-                        CustomerType,
-                        LeaseTerm,
-                        AnnualMileage,
-                        InitialMonths,
-                        MonthlyPriceGBP,
-                        TotalInitialGBP,
-                        VatStatus,
-                        Colour,
-                        Maintenance,
-                        Extras,
-                        FirstName,
-                        LastName,
-                        EmailEncrypted,
-                        PhoneEncrypted,
-                        AddressEncrypted,
-                        PaymentStatus,
-                        CurrentStep
-                    )
-                    OUTPUT INSERTED.OrderID, INSERTED.OrderNumber
-                    VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        CONVERT(VARBINARY(MAX), %s),
-                        CONVERT(VARBINARY(MAX), %s),
-                        CONVERT(VARBINARY(MAX), %s),
-                        'pending_payment',
-                        %s
-                    )
-                    """,
-                    (
-                        order_number,
-                        req.cap_code.strip(),
-                        req.vehicle_name.strip() or "Selected Vehicle",
-                        (req.vehicle_type or "car").strip()[:20],
-                        (req.customer_type or "Personal").strip()[:20],
-                        req.term,
-                        req.mileage,
-                        int(req.initial_months or 1),
-                        float(req.monthly_price_gbp or 0),
-                        float(req.total_initial_gbp or 0),
-                        (req.vat_status or "inc VAT").strip()[:20],
-                        req.colour,
-                        req.maintenance,
-                        req.extras,
-                        (req.first_name or "").strip()[:100] or "Guest",
-                        (req.last_name or "").strip()[:100] or "Customer",
-                        encrypt_pii(req.email),
-                        encrypt_pii(req.phone),
-                        encrypt_pii(req.address),
-                        int(req.current_step or 2),
-                    ),
-                )
-                row = cursor.fetchone()
-                conn.commit()
-                break
-            except pymssql.IntegrityError:
-                conn.rollback()
-                continue
-
-        conn.close()
-        conn = None
-
-        if not row:
-            raise HTTPException(status_code=500, detail="Could not generate a unique order number.")
-
-        return {
-            "success": True,
-            "order_id": row[0],
-            "order_number": row[1],
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        if conn:
-            conn.close()
-        print(f"Create Order Error: {e}")
-        raise HTTPException(status_code=500, detail=f"Could not create order: {str(e)}")
-
 class OrderStepUpdateRequest(BaseModel):
     order_number: str
     email: str
@@ -2866,6 +2771,211 @@ def sync_customer_order_step(req: CustomerStepSyncRequest):
         print(f"Sync Customer Order Step Error: {e}")
         raise HTTPException(status_code=500, detail=f"Could not sync customer step: {str(e)}")
 
+@app.post("/api/orders")
+def create_order(req: OrderCreateRequest):
+    conn = None
+    try:
+        email_clean = req.email.strip().lower()
+        email_hash = hash_value(email_clean)
+
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        # 1. Check if this email already belongs to an existing customer
+        cursor.execute(
+            "SELECT CustomerID FROM dbo.Customers WHERE EmailHash = %s",
+            (email_hash,),
+        )
+        existing_customer = cursor.fetchone()
+        verified_code_id = None
+
+        if existing_customer:
+            customer_id = existing_customer[0]
+            submitted_code = (req.verification_code or "").strip()
+
+            # No code yet -> send one and tell order.html to show the 6-digit prompt
+            if not submitted_code:
+                code = issue_otp(cursor, email_hash)
+                conn.commit()
+                conn.close()
+                send_otp_email(email_clean, code)
+                return {
+                    "success": False,
+                    "requires_verification": True,
+                    "message": "We've emailed a 6-digit verification code to confirm your details.",
+                }
+
+            # Verify the submitted 6-digit code
+            cursor.execute(
+                """
+                SELECT TOP 1 CodeID, CodeHash, ExpiresAt, Attempts
+                FROM dbo.EmailVerificationCodes
+                WHERE EmailHash = %s AND Used = 0
+                ORDER BY CreatedAt DESC
+                """,
+                (email_hash,),
+            )
+            otp_row = cursor.fetchone()
+
+            if not otp_row:
+                conn.close()
+                raise HTTPException(status_code=400, detail="Verification code expired. Please request a new code.")
+
+            code_id, stored_hash, expires_at, attempts = otp_row
+
+            if attempts >= 5 or datetime.utcnow() > expires_at:
+                cursor.execute("UPDATE dbo.EmailVerificationCodes SET Used = 1 WHERE CodeID = %s", (code_id,))
+                conn.commit()
+                conn.close()
+                raise HTTPException(status_code=400, detail="Verification code expired. Please request a new code.")
+
+            if not hmac.compare_digest(stored_hash, hash_value(submitted_code)):
+                cursor.execute(
+                    "UPDATE dbo.EmailVerificationCodes SET Attempts = Attempts + 1 WHERE CodeID = %s",
+                    (code_id,),
+                )
+                conn.commit()
+                conn.close()
+                raise HTTPException(status_code=400, detail="Invalid 6-digit code. Please try again.")
+
+            verified_code_id = code_id
+
+            # Safe to update returning customer's master details now that email ownership is proven
+            cursor.execute(
+                """
+                UPDATE dbo.CustomerDetails
+                SET PhoneEncrypted = CONVERT(VARBINARY(MAX), %s),
+                    AddressEncrypted = CONVERT(VARBINARY(MAX), %s)
+                WHERE CustomerID = %s
+                """,
+                (encrypt_pii(req.phone), encrypt_pii(req.address), customer_id),
+            )
+        else:
+            # 2. Brand-new customer -> create unique Customer + CustomerDetails
+            cursor.execute(
+                """
+                INSERT INTO dbo.Customers (FirstName, LastName, EmailHash, EmailEncrypted)
+                OUTPUT INSERTED.CustomerID
+                VALUES (%s, %s, %s, CONVERT(VARBINARY(MAX), %s))
+                """,
+                (
+                    (req.first_name or "").strip()[:100] or "Guest",
+                    (req.last_name or "").strip()[:100] or "Customer",
+                    email_hash,
+                    encrypt_pii(email_clean),
+                ),
+            )
+            customer_id = cursor.fetchone()[0]
+
+            cursor.execute(
+                """
+                INSERT INTO dbo.CustomerDetails (CustomerID, PhoneEncrypted, AddressEncrypted)
+                VALUES (%s, CONVERT(VARBINARY(MAX), %s), CONVERT(VARBINARY(MAX), %s))
+                """,
+                (customer_id, encrypt_pii(req.phone), encrypt_pii(req.address)),
+            )
+
+        # 3. Insert the Order linked to that single CustomerID
+        row = None
+        for _ in range(5):
+            order_number = generate_order_number()
+            cursor.execute("SAVE TRANSACTION before_order_insert")
+            try:
+                cursor.execute(
+                    """
+                    INSERT INTO dbo.Orders (
+                        CustomerID,
+                        OrderNumber,
+                        CAP_Code,
+                        VehicleName,
+                        VehicleType,
+                        CustomerType,
+                        LeaseTerm,
+                        AnnualMileage,
+                        InitialMonths,
+                        MonthlyPriceGBP,
+                        TotalInitialGBP,
+                        VatStatus,
+                        Colour,
+                        Maintenance,
+                        Extras,
+                        FirstName,
+                        LastName,
+                        EmailEncrypted,
+                        PhoneEncrypted,
+                        AddressEncrypted,
+                        PaymentStatus,
+                        CurrentStep
+                    )
+                    OUTPUT INSERTED.OrderID, INSERTED.OrderNumber
+                    VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        CONVERT(VARBINARY(MAX), %s),
+                        CONVERT(VARBINARY(MAX), %s),
+                        CONVERT(VARBINARY(MAX), %s),
+                        'pending_payment',
+                        %s
+                    )
+                    """,
+                    (
+                        customer_id,
+                        order_number,
+                        req.cap_code.strip(),
+                        req.vehicle_name.strip() or "Selected Vehicle",
+                        (req.vehicle_type or "car").strip()[:20],
+                        (req.customer_type or "Personal").strip()[:20],
+                        req.term,
+                        req.mileage,
+                        int(req.initial_months or 1),
+                        float(req.monthly_price_gbp or 0),
+                        float(req.total_initial_gbp or 0),
+                        (req.vat_status or "inc VAT").strip()[:20],
+                        req.colour,
+                        req.maintenance,
+                        req.extras,
+                        (req.first_name or "").strip()[:100] or "Guest",
+                        (req.last_name or "").strip()[:100] or "Customer",
+                        encrypt_pii(email_clean),
+                        encrypt_pii(req.phone),
+                        encrypt_pii(req.address),
+                        int(req.current_step or 2),
+                    ),
+                )
+                row = cursor.fetchone()
+                break
+            except pymssql.IntegrityError:
+                cursor.execute("ROLLBACK TRANSACTION before_order_insert")
+                continue
+
+        if not row:
+            conn.rollback()
+            conn.close()
+            raise HTTPException(status_code=500, detail="Could not generate a unique order number.")
+
+        # Mark the OTP as used in the same transaction so it cannot be replayed
+        if verified_code_id is not None:
+            cursor.execute(
+                "UPDATE dbo.EmailVerificationCodes SET Used = 1 WHERE CodeID = %s",
+                (verified_code_id,),
+            )
+
+        conn.commit()
+        conn.close()
+        conn = None
+
+        return {
+            "success": True,
+            "order_id": row[0],
+            "order_number": row[1],
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        if conn:
+            conn.rollback()
+            conn.close()
+        print(f"Create Order Error: {e}")
+        raise HTTPException(status_code=500, detail=f"Could not create order: {str(e)}")
 
 def build_finance_provider_payload(cursor, customer_email: str, order_number: str) -> dict:
     """Decrypts customer & financial details in memory solely for outbound finance submission."""
@@ -2954,3 +3064,70 @@ def build_finance_provider_payload(cursor, customer_email: str, order_number: st
             "billing_postcode": decrypt_pii(row[26]),
         },
     }
+
+# Store a dedicated 32+ char secret in your Render/Azure env vars
+HASH_SECRET = os.environ.get("EMAIL_HASH_SECRET", os.environ.get("JWT_SECRET", "change-me")).encode("utf-8")
+
+
+def hash_value(value: str) -> str:
+    normalised = value.strip().lower().encode("utf-8")
+    return hmac.new(HASH_SECRET, normalised, hashlib.sha256).hexdigest()
+
+
+def issue_otp(cursor, email_hash: str) -> str:
+    """Invalidate prior unused codes for this email and create a fresh 6-digit OTP."""
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    code_hash = hash_value(code)
+    expires_at = datetime.utcnow() + timedelta(minutes=10)
+
+    cursor.execute(
+        "UPDATE dbo.EmailVerificationCodes SET Used = 1 WHERE EmailHash = %s AND Used = 0",
+        (email_hash,),
+    )
+    cursor.execute(
+        """
+        INSERT INTO dbo.EmailVerificationCodes (EmailHash, CodeHash, ExpiresAt)
+        VALUES (%s, %s, %s)
+        """,
+        (email_hash, code_hash, expires_at),
+    )
+    return code
+
+
+def send_otp_email(to_email: str, code: str) -> None:
+    """Replace with your SMTP / Resend / SendGrid mailer."""
+    print(f"[Leasio OTP] Verification code for {to_email}: {code}")
+
+
+class SendCodeRequest(BaseModel):
+    email: str
+
+
+class OrderCreateRequest(BaseModel):
+    # Keep all your existing fields here, and add:
+    verification_code: Optional[str] = None
+
+
+@app.post("/api/orders/send-code")
+def send_order_verification_code(req: SendCodeRequest):
+    conn = None
+    try:
+        email = req.email.strip().lower()
+        email_hash = hash_value(email)
+
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        # Only issue a code if the customer actually exists
+        cursor.execute("SELECT CustomerID FROM dbo.Customers WHERE EmailHash = %s", (email_hash,))
+        if cursor.fetchone():
+            code = issue_otp(cursor, email_hash)
+            conn.commit()
+            send_otp_email(email, code)
+
+        conn.close()
+        return {"success": True, "message": "If an account matches this email, a 6-digit code has been sent."}
+    except Exception as e:
+        if conn:
+            conn.close()
+        raise HTTPException(status_code=500, detail=f"Could not send verification code: {str(e)}")
