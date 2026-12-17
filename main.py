@@ -1655,10 +1655,10 @@ def sync_order_to_hubspot(payload: dict) -> dict:
         "vehicle_name": vehicle_name,
         "vehicle_type": payload.get("vehicle_type", "car"),
         "customer_type": payload.get("customer_type", "Personal"),
-        "lease_term": payload.get("term", ""),
-        "annual_mileage": payload.get("mileage", ""),
+        "term": payload.get("term", ""),
+        "mileage": payload.get("mileage", ""),
         "initial_months": payload.get("initial_months", ""),
-        "monthly_price_gbp": payload.get("monthly_price_gbp", ""),
+        "monthly": payload.get("monthly_price_gbp", ""),
         "payment_status": payment_status,
     }
     if stage_id:
