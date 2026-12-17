@@ -590,6 +590,30 @@ async def get_best_offers(vehicle_type: str = "car", limit: int = 9, max_monthly
     except Exception as e:
         return {"error": str(e)}
 
+_BASIC_TRIM_KEYWORDS = (
+    "entry",
+    "base",
+    "standard",
+    "essential",
+    "core",
+    "active",
+    "life",
+    "pure",
+    "se",
+    "s ",
+)
+
+
+def _basic_trim_rank(item: dict) -> tuple:
+    """Ranks basic/cheapest trims first using CAP_Derivative keywords and monthly price."""
+    deriv = f" {(item.get('CAP_Derivative') or '').strip().lower()} "
+    has_basic_kw = 0 if any(kw in deriv for kw in _BASIC_TRIM_KEYWORDS) else 1
+    monthly_num = item.get("_monthly_num")
+    has_price = 0 if monthly_num is not None else 1
+    price_val = float(monthly_num) if monthly_num is not None else float("inf")
+    score_val = float(item["_score"]) if item.get("_score") is not None else float("inf")
+    return (has_basic_kw, has_price, price_val, score_val, deriv.strip())
+
 
 @app.get("/api/search_vehicles")
 async def search_vehicles(
