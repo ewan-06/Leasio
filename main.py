@@ -1675,7 +1675,7 @@ def sync_order_to_hubspot(payload: dict) -> dict:
             b_name = b_match["name"] if b_match else "UK Bank"
             b_last3 = mask_last3(b.get("account_number", ""))
             b_init = mask_initials(b.get("account_name", ""))
-            bank_summary = f"{b_name} {b_last3} ({b_init}) — full bank details stored encrypted in Azure SQL"
+            bank_summary = f"{b_name} {b_last3} ({b_init})"
 
         note_html = (
             f"<strong>Order Paid (£350 Fee Received) — Ready for Finance Submission</strong><br>"
