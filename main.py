@@ -1755,29 +1755,49 @@ def create_checkout_session(data: CheckoutRequest):
     FIXED_FEE_GBP = 350.00
     monthly_rate = data.monthly_price_gbp
     quoted_initial_rental = None
+    resolved_order_number = (data.order_number or "").strip()
 
-    if data.cap_code and data.term and data.mileage and data.initial_months:
-        conn = None
-        try:
-            conn = get_db_connection()
-            cursor = conn.cursor()
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        # If order_number wasn't passed by the client, look up the most recent order for this email & CAP code
+        if not resolved_order_number and data.email:
+            target_email = normalize_email(data.email)
+            cursor.execute(
+                """
+                SELECT TOP 1 OrderNumber, EmailEncrypted
+                FROM dbo.Orders
+                WHERE OrderNumber LIKE 'ORD-%'
+                  AND (%s = '' OR CAP_Code = %s)
+                ORDER BY OrderID DESC
+                """,
+                ((data.cap_code or "").strip(), (data.cap_code or "").strip()),
+            )
+            for o_row in cursor.fetchall():
+                if o_row[0] and normalize_email(decrypt_pii(o_row[1])) == target_email:
+                    resolved_order_number = o_row[0].strip()
+                    break
+
+        if data.cap_code and data.term and data.mileage and data.initial_months:
             cursor.execute(
                 "SELECT dbo.RentalWithFees(%s, %s, %s, %s)",
                 (data.cap_code.strip(), int(data.term), int(data.mileage), int(data.initial_months)),
             )
             row = cursor.fetchone()
-            conn.close()
-            conn = None
-
             if row and row[0] is not None:
                 monthly_inc_vat = float(row[0])
                 is_business = data.customer_type.strip().lower() == "business"
                 monthly_rate = round((monthly_inc_vat / 1.2) if is_business else monthly_inc_vat, 2)
                 quoted_initial_rental = round(monthly_rate * int(data.initial_months), 2)
-        except Exception as exc:
-            if conn:
-                conn.close()
-            print(f"Quote lookup warning during checkout: {exc}")
+
+        conn.close()
+        conn = None
+    except Exception as exc:
+        if conn:
+            conn.close()
+        print(f"Checkout DB lookup warning: {exc}")
 
     try:
         session = stripe.checkout.Session.create(
@@ -1802,7 +1822,7 @@ def create_checkout_session(data: CheckoutRequest):
                 }
             ],
             metadata={
-                "order_number": (data.order_number or "").strip(),
+                "order_number": resolved_order_number,
                 "cap_code": data.cap_code,
                 "vehicle_name": data.vehicle_name,
                 "customer_type": data.customer_type,
@@ -1815,6 +1835,24 @@ def create_checkout_session(data: CheckoutRequest):
             success_url="https://leasio.co.uk/order?payment=success",
             cancel_url="https://leasio.co.uk/order?payment=cancelled",
         )
+
+        # Save StripeSessionId onto the order if we have a real ORD-... order number
+        if resolved_order_number and getattr(session, "id", None):
+            s_conn = None
+            try:
+                s_conn = get_db_connection()
+                s_cur = s_conn.cursor()
+                s_cur.execute(
+                    "UPDATE dbo.Orders SET StripeSessionId = %s WHERE OrderNumber = %s",
+                    (session.id, resolved_order_number),
+                )
+                s_conn.commit()
+            except Exception as s_exc:
+                print(f"Could not save StripeSessionId for {resolved_order_number}: {s_exc}")
+            finally:
+                if s_conn:
+                    s_conn.close()
+
         return {"checkout_url": session.url}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
@@ -1866,6 +1904,18 @@ async def stripe_webhook(request: Request):
             elif session_id:
                 cursor.execute(
                     """
+                    SELECT TOP 1 OrderNumber
+                    FROM dbo.Orders
+                    WHERE StripeSessionId = %s
+                    ORDER BY OrderID DESC
+                    """,
+                    (session_id,),
+                )
+                matched_order = cursor.fetchone()
+                if matched_order and matched_order[0]:
+                    order_number = matched_order[0].strip()
+                cursor.execute(
+                    """
                     UPDATE dbo.Orders
                     SET PaymentStatus = 'paid',
                         PaidAt = SYSDATETIME()
@@ -1878,11 +1928,13 @@ async def stripe_webhook(request: Request):
             conn.close()
             conn = None
 
-            if customer_email:
+            if not order_number:
+                print(f"Stripe webhook warning: missing order_number for session {session_id}; skipping HubSpot deal creation.")
+            elif customer_email:
                 quoted_initial_raw = metadata.get("quoted_initial_rental_gbp")
                 monthly_raw = metadata.get("monthly_price_gbp")
                 sync_order_to_hubspot({
-                    "order_number": order_number or session_id,
+                    "order_number": order_number,
                     "cap_code": metadata.get("cap_code", ""),
                     "vehicle_name": metadata.get("vehicle_name", ""),
                     "customer_type": metadata.get("customer_type", "Personal"),
@@ -1906,8 +1958,8 @@ async def stripe_webhook(request: Request):
     return {"received": True}
 
 def generate_order_number() -> str:
-    # Generates a random 9-digit number (1,000,000,000 to 9,999,999,999)
-    return f"ORD-{secrets.randbelow(9_000_000_000) + 1_000_000_000}"
+    # Generates a random 6-digit number (000000 to 999999)
+    return f"ORD-{secrets.randbelow(1_000_000):06d}"
 
 class OrderStepUpdateRequest(BaseModel):
     order_number: str
@@ -4137,83 +4189,83 @@ def create_order(req: OrderCreateRequest):
             # Mint a verification token so this new customer can complete Steps 1-3 via /api/sync_customer_order_step
             issued_token = create_verification_token(customer_id, email_hash)
 
-            # 3. Insert the Order with a random public OrderNumber (OrderID remains internal sequential)
-            row = None
-            for _ in range(5):
-                order_number = generate_order_number()
-                cursor.execute("SAVE TRANSACTION before_order_insert")
-                try:
-                    cursor.execute(
-                        """
-                        INSERT INTO dbo.Orders (
-                            CustomerID,
-                            OrderNumber,
-                            CAP_Code,
-                            VehicleName,
-                            VehicleType,
-                            CustomerType,
-                            LeaseTerm,
-                            AnnualMileage,
-                            InitialMonths,
-                            MonthlyPriceGBP,
-                            TotalInitialGBP,
-                            VatStatus,
-                            Colour,
-                            Maintenance,
-                            Extras,
-                            FirstName,
-                            LastName,
-                            EmailEncrypted,
-                            PhoneEncrypted,
-                            AddressEncrypted,
-                            PaymentStatus,
-                            CurrentStep
-                        )
-                        OUTPUT INSERTED.OrderID, INSERTED.OrderNumber
-                        VALUES (
-                            CAST(%s AS UNIQUEIDENTIFIER),
-                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                            CONVERT(VARBINARY(MAX), %s),
-                            CONVERT(VARBINARY(MAX), %s),
-                            CONVERT(VARBINARY(MAX), %s),
-                            'pending_payment',
-                            %s
-                        )
-                        """,
-                        (
-                            customer_id,
-                            order_number,
-                            req.cap_code.strip(),
-                            req.vehicle_name.strip() or "Selected Vehicle",
-                            (req.vehicle_type or "car").strip()[:20],
-                            (req.customer_type or "Personal").strip()[:20],
-                            req.term,
-                            req.mileage,
-                            int(req.initial_months or 1),
-                            float(req.monthly_price_gbp or 0),
-                            float(req.total_initial_gbp or 0),
-                            (req.vat_status or "inc VAT").strip()[:20],
-                            req.colour,
-                            req.maintenance,
-                            req.extras,
-                            order_first_name,
-                            order_last_name,
-                            encrypt_pii(email_clean),
-                            order_phone_enc,
-                            order_address_enc,
-                            order_step,
-                        ),
+        # 3. Insert the Order with a random 6-digit public OrderNumber (OrderID remains internal sequential)
+        row = None
+        for _ in range(10):
+            order_number = generate_order_number()
+            cursor.execute("SAVE TRANSACTION before_order_insert")
+            try:
+                cursor.execute(
+                    """
+                    INSERT INTO dbo.Orders (
+                        CustomerID,
+                        OrderNumber,
+                        CAP_Code,
+                        VehicleName,
+                        VehicleType,
+                        CustomerType,
+                        LeaseTerm,
+                        AnnualMileage,
+                        InitialMonths,
+                        MonthlyPriceGBP,
+                        TotalInitialGBP,
+                        VatStatus,
+                        Colour,
+                        Maintenance,
+                        Extras,
+                        FirstName,
+                        LastName,
+                        EmailEncrypted,
+                        PhoneEncrypted,
+                        AddressEncrypted,
+                        PaymentStatus,
+                        CurrentStep
                     )
-                    row = cursor.fetchone()
-                    break
-                except pymssql.IntegrityError:
-                    cursor.execute("ROLLBACK TRANSACTION before_order_insert")
-                    continue
-    
-            if not row:
-                conn.rollback()
-                conn.close()
-                raise HTTPException(status_code=500, detail="Could not generate a unique order number.")
+                    OUTPUT INSERTED.OrderID, INSERTED.OrderNumber
+                    VALUES (
+                        CAST(%s AS UNIQUEIDENTIFIER),
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        CONVERT(VARBINARY(MAX), %s),
+                        CONVERT(VARBINARY(MAX), %s),
+                        CONVERT(VARBINARY(MAX), %s),
+                        'pending_payment',
+                        %s
+                    )
+                    """,
+                    (
+                        customer_id,
+                        order_number,
+                        req.cap_code.strip(),
+                        req.vehicle_name.strip() or "Selected Vehicle",
+                        (req.vehicle_type or "car").strip()[:20],
+                        (req.customer_type or "Personal").strip()[:20],
+                        req.term,
+                        req.mileage,
+                        int(req.initial_months or 1),
+                        float(req.monthly_price_gbp or 0),
+                        float(req.total_initial_gbp or 0),
+                        (req.vat_status or "inc VAT").strip()[:20],
+                        req.colour,
+                        req.maintenance,
+                        req.extras,
+                        order_first_name,
+                        order_last_name,
+                        encrypt_pii(email_clean),
+                        order_phone_enc,
+                        order_address_enc,
+                        order_step,
+                    ),
+                )
+                row = cursor.fetchone()
+                break
+            except pymssql.IntegrityError:
+                cursor.execute("ROLLBACK TRANSACTION before_order_insert")
+                continue
+
+        if not row:
+            conn.rollback()
+            conn.close()
+            raise HTTPException(status_code=500, detail="Could not generate a unique order number.")
 
 
         conn.commit()
