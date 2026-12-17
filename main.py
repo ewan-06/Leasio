@@ -469,22 +469,30 @@ async def get_vehicle_types(make: str, model: str = "", fuel: str = ""):
             SELECT DISTINCT c.CAP_Code, c.CAP_Derivative, c.Model, c.Fuel
             FROM dbo.Conduit c
             WHERE {" AND ".join(where_clauses)}
-            ORDER BY c.CAP_Derivative ASC, c.Model ASC
+            ORDER BY c.Model ASC, c.CAP_Derivative ASC
         """
         cursor.execute(sql, tuple(params))
         results = cursor.fetchall()
         conn.close()
-        return {
-            "types": [
-                {
-                    "cap_code": row[0],
-                    "type_name": row[1] or "Standard Spec",
-                    "model": row[2] or "",
-                    "fuel": row[3] or "",
-                }
-                for row in results
-            ]
-        }
+
+        types_list = [
+            {
+                "cap_code": row[0],
+                "type_name": row[1] or "Standard Spec",
+                "model": row[2] or "",
+                "fuel": row[3] or "",
+            }
+            for row in results
+        ]
+        # Put base trims (no optional [Pack]) before pack trims
+        types_list.sort(
+            key=lambda t: (
+                t["model"].lower(),
+                1 if ("[" in t["type_name"] or re.search(r"\bpack\b", t["type_name"], re.I)) else 0,
+                t["type_name"].lower(),
+            )
+        )
+        return {"types": types_list}
     except Exception as e:
         return {"error": str(e)}
 
@@ -590,29 +598,29 @@ async def get_best_offers(vehicle_type: str = "car", limit: int = 9, max_monthly
     except Exception as e:
         return {"error": str(e)}
 
-_BASIC_TRIM_KEYWORDS = (
-    "entry",
-    "base",
-    "standard",
-    "essential",
-    "core",
-    "active",
-    "life",
-    "pure",
-    "se",
-    "s ",
+
+_BASIC_TRIM_RE = re.compile(
+    r"\b(entry|base|standard|essential|core|active|life|pure|se|s)\b",
+    re.IGNORECASE,
 )
+_PACK_TRIM_RE = re.compile(r"\[|\]|\bpack\b", re.IGNORECASE)
+
+
+def _has_optional_pack(derivative: str) -> bool:
+    """Returns True if CAP_Derivative includes an optional pack (e.g. [Tech Pack], [Tech Plus Pack])."""
+    return bool(_PACK_TRIM_RE.search(derivative or ""))
 
 
 def _basic_trim_rank(item: dict) -> tuple:
-    """Ranks basic/cheapest trims first using CAP_Derivative keywords and monthly price."""
-    deriv = f" {(item.get('CAP_Derivative') or '').strip().lower()} "
-    has_basic_kw = 0 if any(kw in deriv for kw in _BASIC_TRIM_KEYWORDS) else 1
+    """Ranks true base trims first: non-pack trims ahead of pack trims, then cheapest monthly price."""
+    deriv = (item.get("CAP_Derivative") or "").strip()
+    has_pack = 1 if _has_optional_pack(deriv) else 0
     monthly_num = item.get("_monthly_num")
     has_price = 0 if monthly_num is not None else 1
     price_val = float(monthly_num) if monthly_num is not None else float("inf")
+    has_basic_kw = 0 if _BASIC_TRIM_RE.search(deriv) else 1
     score_val = float(item["_score"]) if item.get("_score") is not None else float("inf")
-    return (has_basic_kw, has_price, price_val, score_val, deriv.strip())
+    return (has_pack, has_price, price_val, has_basic_kw, score_val, len(deriv), deriv.lower())
 
 
 @app.get("/api/search_vehicles")
@@ -625,7 +633,8 @@ async def search_vehicles(
     max_price: float = 0,
     size: str = "",
     bodytype: str = "",
-    group_by_make: bool = True,
+    group_by_model: bool = True,
+    group_by_make: Optional[bool] = None,
     page: int = 1,
     limit: int = 24,
 ):
@@ -654,23 +663,20 @@ async def search_vehicles(
         b_low = bodytype.strip().lower()
         results = [v for v in results if v["_bodytype"] == b_low]
 
-    if group_by_make:
-        grouped_by_make: dict[str, list[dict]] = {}
+    if group_by_model:
+        grouped_by_model: dict[tuple[str, str], list[dict]] = {}
         for v in results:
             m_key = (v.get("Make") or "").strip().lower()
+            mod_key = (v.get("Model") or "").strip().lower()
             if not m_key:
                 continue
-            grouped_by_make.setdefault(m_key, []).append(v)
+            grouped_by_model.setdefault((m_key, mod_key), []).append(v)
 
         deduped_results: list[dict] = []
-        for m_key, trims in grouped_by_make.items():
+        for _, trims in grouped_by_model.items():
+            # Prefer non-pack base trims for the search card; all trims (including Tech Pack) remain selectable on vehicles.html
             best_basic = min(trims, key=_basic_trim_rank)
-            # Also reflect the cheapest monthly price across trims of this make if available
-            priced = [float(t["_monthly_num"]) for t in trims if t.get("_monthly_num") is not None]
-            cheapest_num = min(priced) if priced else best_basic.get("_monthly_num")
             rep = dict(best_basic)
-            rep["_monthly_num"] = cheapest_num
-            rep["Monthly"] = round(cheapest_num, 2) if cheapest_num is not None else "POA"
             rep["TrimCount"] = len(trims)
             deduped_results.append(rep)
         results = deduped_results
@@ -679,8 +685,6 @@ async def search_vehicles(
         results = sorted(results, key=lambda v: (v["_monthly_num"] is None, v["_monthly_num"] or 0))
     elif sort == "price_desc":
         results = sorted(results, key=lambda v: v["_monthly_num"] if v["_monthly_num"] is not None else -1, reverse=True)
-    elif group_by_make and not sort:
-        results = sorted(results, key=lambda v: (v.get("Make") or "").lower())
     else:
         results = sorted(results, key=lambda v: (v["_score"] is None, v["_score"] or 0))
 
@@ -1747,7 +1751,7 @@ def sync_order_to_hubspot(payload: dict) -> dict:
             b_name = b_match["name"] if b_match else "UK Bank"
             b_last3 = mask_last3(b.get("account_number", ""))
             b_init = mask_initials(b.get("account_name", ""))
-            bank_summary = f"{b_name} {b_last3} ({b_init})"
+            bank_summary = f"{b_name} {b_last3} ({b_init}) — full bank details stored encrypted in Azure SQL"
 
         note_html = (
             f"<strong>Order Paid (£350 Fee Received) — Ready for Finance Submission</strong><br>"
@@ -2030,8 +2034,8 @@ async def stripe_webhook(request: Request):
     return {"received": True}
 
 def generate_order_number() -> str:
-    # 10 billion combinations (0000000000 to 9999999999)
-    return f"ORD-{secrets.randbelow(10_000_000_000):010d}"
+    # Generates a random 6-digit number (000000 to 999999)
+    return f"ORD-{secrets.randbelow(1_000_000):06d}"
 
 class OrderStepUpdateRequest(BaseModel):
     order_number: str
