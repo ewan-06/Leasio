@@ -436,7 +436,7 @@ async def calculate_monthly(cap_code: str, term: int, mileage: int, initial: int
 
 
 @app.get("/api/get_types")
-async def get_vehicle_types(make: str, model: str, fuel: str):
+async def get_vehicle_types(make: str, model: str = "", fuel: str = ""):
     try:
         db_password = os.getenv("SQL_USER_PASSWORD", "")
         conn = pymssql.connect(
@@ -446,24 +446,45 @@ async def get_vehicle_types(make: str, model: str, fuel: str):
             database="Leasio_database",
         )
         cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT c.CAP_Code, c.CAP_Derivative
+
+        where_clauses = [
+            "c.Manufacturer = %s",
+            """(
+                EXISTS (SELECT 1 FROM dbo.Car_RVs rv WHERE rv.CAP_Code = c.CAP_Code)
+                OR
+                EXISTS (SELECT 1 FROM dbo.LCV_RVs lcv WHERE lcv.CAP_Code = c.CAP_Code)
+            )""",
+        ]
+        params = [make.strip()]
+
+        if model and model.strip():
+            where_clauses.append("c.Model = %s")
+            params.append(model.strip())
+
+        if fuel and fuel.strip() and fuel.strip().lower() not in ("any", "any fuel", "any fuel type", "all"):
+            where_clauses.append("c.Fuel = %s")
+            params.append(fuel.strip())
+
+        sql = f"""
+            SELECT DISTINCT c.CAP_Code, c.CAP_Derivative, c.Model, c.Fuel
             FROM dbo.Conduit c
-            WHERE c.Manufacturer = %s
-              AND c.Model = %s
-              AND c.Fuel = %s
-              AND (
-                  EXISTS (SELECT 1 FROM dbo.Car_RVs rv WHERE rv.CAP_Code = c.CAP_Code)
-                  OR
-                  EXISTS (SELECT 1 FROM dbo.LCV_RVs lcv WHERE lcv.CAP_Code = c.CAP_Code)
-              )
-            """,
-            (make, model, fuel),
-        )
+            WHERE {" AND ".join(where_clauses)}
+            ORDER BY c.CAP_Derivative ASC, c.Model ASC
+        """
+        cursor.execute(sql, tuple(params))
         results = cursor.fetchall()
         conn.close()
-        return {"types": [{"cap_code": row[0], "type_name": row[1]} for row in results]}
+        return {
+            "types": [
+                {
+                    "cap_code": row[0],
+                    "type_name": row[1] or "Standard Spec",
+                    "model": row[2] or "",
+                    "fuel": row[3] or "",
+                }
+                for row in results
+            ]
+        }
     except Exception as e:
         return {"error": str(e)}
 
@@ -580,6 +601,7 @@ async def search_vehicles(
     max_price: float = 0,
     size: str = "",
     bodytype: str = "",
+    group_by_make: bool = True,
     page: int = 1,
     limit: int = 24,
 ):
@@ -608,19 +630,45 @@ async def search_vehicles(
         b_low = bodytype.strip().lower()
         results = [v for v in results if v["_bodytype"] == b_low]
 
+    if group_by_make:
+        grouped_by_make: dict[str, list[dict]] = {}
+        for v in results:
+            m_key = (v.get("Make") or "").strip().lower()
+            if not m_key:
+                continue
+            grouped_by_make.setdefault(m_key, []).append(v)
+
+        deduped_results: list[dict] = []
+        for m_key, trims in grouped_by_make.items():
+            best_basic = min(trims, key=_basic_trim_rank)
+            # Also reflect the cheapest monthly price across trims of this make if available
+            priced = [float(t["_monthly_num"]) for t in trims if t.get("_monthly_num") is not None]
+            cheapest_num = min(priced) if priced else best_basic.get("_monthly_num")
+            rep = dict(best_basic)
+            rep["_monthly_num"] = cheapest_num
+            rep["Monthly"] = round(cheapest_num, 2) if cheapest_num is not None else "POA"
+            rep["TrimCount"] = len(trims)
+            deduped_results.append(rep)
+        results = deduped_results
+
     if sort == "price_asc":
         results = sorted(results, key=lambda v: (v["_monthly_num"] is None, v["_monthly_num"] or 0))
     elif sort == "price_desc":
         results = sorted(results, key=lambda v: v["_monthly_num"] if v["_monthly_num"] is not None else -1, reverse=True)
+    elif group_by_make and not sort:
+        results = sorted(results, key=lambda v: (v.get("Make") or "").lower())
     else:
         results = sorted(results, key=lambda v: (v["_score"] is None, v["_score"] or 0))
 
     total_count = len(results)
-    offset = (page - 1) * limit
-    page_items = [
-        {k: v[k] for k in ("Make", "Model", "CAP_Derivative", "Fuel", "CAP_Code", "Monthly", "VehicleType")}
-        for v in results[offset:offset + limit]
-    ]
+    offset = (max(1, page) - 1) * limit
+    out_keys = ("Make", "Model", "CAP_Derivative", "Fuel", "CAP_Code", "Monthly", "VehicleType")
+    page_items = []
+    for v in results[offset:offset + limit]:
+        row_obj = {k: v[k] for k in out_keys}
+        if "TrimCount" in v:
+            row_obj["TrimCount"] = v["TrimCount"]
+        page_items.append(row_obj)
 
     return {
         "total_count": total_count,
