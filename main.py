@@ -1433,8 +1433,276 @@ def update_account_details(req: UpdateAccountRequest, current_user: dict = Depen
         print(f"Update Account Error: {e}")
         raise HTTPException(status_code=500, detail="Could not update account details.")
 
-def sync_order_to_hubspot(payload: dict):
-    print("HubSpot order sync payload:", payload.get("order_number"))
+HUBSPOT_DEAL_PIPELINE_ID = os.getenv("HUBSPOT_DEAL_PIPELINE_ID", "default").strip()
+HUBSPOT_DEAL_STAGE_PENDING = os.getenv("HUBSPOT_DEAL_STAGE_PENDING", "").strip()
+HUBSPOT_DEAL_STAGE_PAID = os.getenv("HUBSPOT_DEAL_STAGE_PAID", "").strip()
+INCLUDE_RAW_BANK_IN_HUBSPOT = os.getenv("INCLUDE_RAW_BANK_IN_HUBSPOT", "false").strip().lower() == "true"
+
+
+def upsert_hubspot_contact(email_norm: str, properties: dict) -> str | None:
+    """Creates or updates a HubSpot Contact by email and returns the Contact ID."""
+    if not HUBSPOT_ACCESS_TOKEN or not email_norm:
+        return None
+
+    clean_props = {
+        k: str(v).strip()
+        for k, v in properties.items()
+        if v is not None and str(v).strip() != ""
+    }
+    clean_props["email"] = email_norm
+
+    headers = {**_hs_headers(), "Content-Type": "application/json"}
+    contact_id = _find_hubspot_contact_id(email_norm)
+
+    if contact_id:
+        resp = requests.patch(
+            f"https://api.hubapi.com/crm/v3/objects/contacts/{contact_id}",
+            headers=headers,
+            json={"properties": clean_props},
+            timeout=15,
+        )
+        if not resp.ok:
+            print(f"HubSpot contact update failed ({resp.status_code}): {resp.text}")
+        return contact_id
+
+    resp = requests.post(
+        "https://api.hubapi.com/crm/v3/objects/contacts",
+        headers=headers,
+        json={"properties": clean_props},
+        timeout=15,
+    )
+    if resp.ok:
+        return str((resp.json() or {}).get("id") or "")
+    print(f"HubSpot contact create failed ({resp.status_code}): {resp.text}")
+    return None
+
+
+def upsert_hubspot_deal(order_number: str, deal_properties: dict, contact_id: str | None = None) -> str | None:
+    """Creates a Deal associated with the Contact (associationTypeId=3) or updates the existing Deal."""
+    if not HUBSPOT_ACCESS_TOKEN or not order_number:
+        return None
+
+    order_prop = HUBSPOT_DEAL_ORDER_PROPERTY or "order_number"
+    clean_props = {
+        k: str(v).strip()
+        for k, v in deal_properties.items()
+        if v is not None and str(v).strip() != ""
+    }
+    clean_props[order_prop] = order_number.strip()
+
+    headers = {**_hs_headers(), "Content-Type": "application/json"}
+    existing_deal_id = _find_hubspot_deal_id(order_number)
+
+    if existing_deal_id:
+        resp = requests.patch(
+            f"https://api.hubapi.com/crm/v3/objects/deals/{existing_deal_id}",
+            headers=headers,
+            json={"properties": clean_props},
+            timeout=15,
+        )
+        if not resp.ok:
+            print(f"HubSpot deal update failed ({resp.status_code}): {resp.text}")
+        return existing_deal_id
+
+    body: dict = {"properties": clean_props}
+    if contact_id:
+        # HUBSPOT_DEFINED associationTypeId 3 = Deal -> Contact
+        body["associations"] = [
+            {
+                "to": {"id": str(contact_id)},
+                "types": [{"associationCategory": "HUBSPOT_DEFINED", "associationTypeId": 3}],
+            }
+        ]
+
+    resp = requests.post(
+        "https://api.hubapi.com/crm/v3/objects/deals",
+        headers=headers,
+        json=body,
+        timeout=15,
+    )
+    if resp.ok:
+        return str((resp.json() or {}).get("id") or "")
+    print(f"HubSpot deal create failed ({resp.status_code}): {resp.text}")
+    return None
+
+
+def attach_hubspot_order_note(contact_id: str | None, deal_id: str | None, html_body: str) -> None:
+    """Attaches a structured finance-handoff Note to the HubSpot Contact and Deal."""
+    if not HUBSPOT_ACCESS_TOKEN or (not contact_id and not deal_id):
+        return
+
+    associations = []
+    if contact_id:
+        associations.append({
+            "to": {"id": str(contact_id)},
+            "types": [{"associationCategory": "HUBSPOT_DEFINED", "associationTypeId": 202}],
+        })
+    if deal_id:
+        associations.append({
+            "to": {"id": str(deal_id)},
+            "types": [{"associationCategory": "HUBSPOT_DEFINED", "associationTypeId": 214}],
+        })
+
+    resp = requests.post(
+        "https://api.hubapi.com/crm/v3/objects/notes",
+        headers={**_hs_headers(), "Content-Type": "application/json"},
+        json={
+            "properties": {
+                "hs_timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "hs_note_body": html_body,
+            },
+            "associations": associations,
+        },
+        timeout=15,
+    )
+    if not resp.ok:
+        print(f"HubSpot order note failed ({resp.status_code}): {resp.text}")
+
+
+def sync_order_to_hubspot(payload: dict) -> dict:
+    """Syncs Contact + Deal (+ Finance Handoff Note when paid) to HubSpot CRM v3."""
+    if not HUBSPOT_ACCESS_TOKEN:
+        return {"synced": False, "reason": "HUBSPOT_ACCESS_TOKEN not configured"}
+
+    email_norm = normalize_email(payload.get("email", ""))
+    order_number = (payload.get("order_number") or "").strip()
+    payment_status = (payload.get("payment_status") or "pending_payment").strip().lower()
+    if not email_norm or not order_number:
+        return {"synced": False, "reason": "Missing email or order_number"}
+
+    # Pull full decrypted customer profile from Azure SQL (covers both new & returning Quick Orders)
+    finance_data = None
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        finance_data = build_finance_provider_payload(cursor, email_norm, order_number)
+    except Exception as db_err:
+        print(f"HubSpot sync profile lookup warning for {order_number}: {db_err}")
+    finally:
+        if conn:
+            conn.close()
+
+    # 1. Build Contact properties (matches your existing HubSpot property names from forward_step_to_hubspot)
+    contact_props = {
+        "firstname": payload.get("first_name", ""),
+        "lastname": payload.get("last_name", ""),
+        "order_number": order_number,
+        "cap_code": payload.get("cap_code", ""),
+        "vehicle_name": payload.get("vehicle_name", ""),
+        "customer_type": payload.get("customer_type", "Personal"),
+        "term": payload.get("term", ""),
+        "mileage": payload.get("mileage", ""),
+        "initial": payload.get("initial_months", ""),
+        "monthly": payload.get("monthly_price_gbp", ""),
+    }
+
+    if finance_data:
+        app_info = finance_data["applicant"]
+        addr_info = finance_data["address"]
+        emp_info = finance_data["employment"]
+        bank_info = finance_data["bank_and_billing"]
+
+        contact_props.update({
+            "title": app_info.get("title"),
+            "firstname": app_info.get("first_name") or contact_props["firstname"],
+            "lastname": app_info.get("last_name") or contact_props["lastname"],
+            "phone": app_info.get("phone"),
+            "dob": app_info.get("date_of_birth"),
+            "house_namenumber": addr_info.get("house_name"),
+            "address": addr_info.get("street"),
+            "city": addr_info.get("city"),
+            "state": addr_info.get("county"),
+            "post_code": addr_info.get("postcode"),
+            "years_at_address": addr_info.get("years_at_address"),
+            "months_at_address": addr_info.get("months_at_address"),
+            "employment_contract": emp_info.get("type"),
+            "employment_role": emp_info.get("role"),
+            "employment_sub_role": emp_info.get("sub_role"),
+            "university_degree": emp_info.get("degree"),
+            "graduation_date": emp_info.get("graduation_year"),
+            "annual_income": emp_info.get("annual_income_gbp"),
+        })
+
+        prev_lines = []
+        for idx, pa in enumerate(addr_info.get("previous_addresses") or [], start=1):
+            parts = [pa.get("house_name"), pa.get("street"), pa.get("city"), pa.get("county"), pa.get("postcode")]
+            line = ", ".join(p for p in parts if p)
+            if line:
+                prev_lines.append(f"{idx}. {line} ({pa.get('years_at_address', 0)}y {pa.get('months_at_address', 0)}m)")
+        if prev_lines:
+            contact_props["previous_addresses"] = "\n".join(prev_lines)
+
+        if INCLUDE_RAW_BANK_IN_HUBSPOT:
+            contact_props.update({
+                "account_holder_name": bank_info.get("account_name"),
+                "account_number": bank_info.get("account_number"),
+                "sort_code": bank_info.get("sort_code"),
+            })
+
+    contact_id = upsert_hubspot_contact(email_norm, contact_props)
+
+    # 2. Upsert Deal associated with the Contact
+    is_paid = payment_status == "paid"
+    stage_id = HUBSPOT_DEAL_STAGE_PAID if is_paid else HUBSPOT_DEAL_STAGE_PENDING
+    vehicle_name = payload.get("vehicle_name") or "Selected Vehicle"
+
+    deal_props = {
+        "dealname": f"{order_number} — {vehicle_name}",
+        "pipeline": HUBSPOT_DEAL_PIPELINE_ID or "default",
+        "amount": payload.get("charged_fee_gbp") if is_paid else payload.get("total_initial_gbp", 350.0),
+        "cap_code": payload.get("cap_code", ""),
+        "vehicle_name": vehicle_name,
+        "vehicle_type": payload.get("vehicle_type", "car"),
+        "customer_type": payload.get("customer_type", "Personal"),
+        "lease_term": payload.get("term", ""),
+        "annual_mileage": payload.get("mileage", ""),
+        "initial_months": payload.get("initial_months", ""),
+        "monthly_price_gbp": payload.get("monthly_price_gbp", ""),
+        "payment_status": payment_status,
+    }
+    if stage_id:
+        deal_props["dealstage"] = stage_id
+
+    deal_id = upsert_hubspot_deal(order_number, deal_props, contact_id=contact_id)
+
+    # 3. On payment, attach a clean Finance Handoff Summary Note & mark dbo.Orders.HubSpotSynced = 1
+    if is_paid and deal_id:
+        bank_summary = "Stored encrypted in Azure SQL"
+        if finance_data:
+            b = finance_data["bank_and_billing"]
+            b_match = lookup_uk_bank_from_sort_code(b.get("sort_code", ""))
+            b_name = b_match["name"] if b_match else "UK Bank"
+            b_last3 = mask_last3(b.get("account_number", ""))
+            b_init = mask_initials(b.get("account_name", ""))
+            bank_summary = f"{b_name} {b_last3} ({b_init}) — full bank details stored encrypted in Azure SQL"
+
+        note_html = (
+            f"<strong>Order Paid (£350 Fee Received) — Ready for Finance Submission</strong><br>"
+            f"Order: {order_number}<br>"
+            f"Vehicle: {vehicle_name} (CAP: {payload.get('cap_code', '')})<br>"
+            f"Terms: {payload.get('term', '')}m | {payload.get('mileage', '')} mi/yr | "
+            f"{payload.get('initial_months', '')}m initial | £{payload.get('monthly_price_gbp', '')}/mo ({payload.get('vat_status', '')})<br>"
+            f"Bank: {bank_summary}"
+        )
+        attach_hubspot_order_note(contact_id, deal_id, note_html)
+
+        sync_conn = None
+        try:
+            sync_conn = get_db_connection()
+            sync_cur = sync_conn.cursor()
+            sync_cur.execute(
+                "UPDATE dbo.Orders SET HubSpotSynced = 1 WHERE OrderNumber = %s",
+                (order_number,),
+            )
+            sync_conn.commit()
+        except Exception as flag_err:
+            print(f"Could not set HubSpotSynced=1 for {order_number}: {flag_err}")
+        finally:
+            if sync_conn:
+                sync_conn.close()
+
+    return {"synced": bool(contact_id or deal_id), "contact_id": contact_id, "deal_id": deal_id}
 
 
 class OrderCreateRequest(BaseModel):
@@ -3940,6 +4208,28 @@ def create_order(req: OrderCreateRequest):
         conn.commit()
         conn.close()
         conn = None
+
+        # Sync Contact + Pending Deal to HubSpot without blocking order creation if HubSpot is slow
+        try:
+            sync_order_to_hubspot({
+                "order_number": row[1],
+                "cap_code": req.cap_code.strip(),
+                "vehicle_name": req.vehicle_name.strip() or "Selected Vehicle",
+                "vehicle_type": (req.vehicle_type or "car").strip()[:20],
+                "customer_type": (req.customer_type or "Personal").strip()[:20],
+                "term": req.term or "",
+                "mileage": req.mileage or "",
+                "initial_months": int(req.initial_months or 1),
+                "monthly_price_gbp": float(req.monthly_price_gbp or 0),
+                "total_initial_gbp": float(req.total_initial_gbp or 0),
+                "vat_status": (req.vat_status or "inc VAT").strip()[:20],
+                "first_name": order_first_name,
+                "last_name": order_last_name,
+                "email": email_clean,
+                "payment_status": "pending_payment",
+            })
+        except Exception as hs_err:
+            print(f"HubSpot initial order sync warning ({row[1]}): {hs_err}")
 
         return {
             "success": True,
