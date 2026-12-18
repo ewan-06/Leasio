@@ -2034,8 +2034,8 @@ async def stripe_webhook(request: Request):
     return {"received": True}
 
 def generate_order_number() -> str:
-    # Generates a random 6-digit number (000000 to 999999)
-    return f"ORD-{secrets.randbelow(1_000_000):06d}"
+    # Generates a random 9-digit number (000000000 to 999999999)
+    return f"ORD-{secrets.randbelow(1_000_000_000):09d}"
 
 class OrderStepUpdateRequest(BaseModel):
     order_number: str
