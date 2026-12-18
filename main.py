@@ -21,6 +21,7 @@ import bcrypt
 import requests
 import re
 import json
+import html as html_lib
 
 EMAIL_API_KEY = os.getenv("EMAIL_API_KEY", "")
 NOREPLY_FROM = os.getenv("NOREPLY_FROM_EMAIL", "Leasio <noreply@leasio.co.uk>")
@@ -383,15 +384,362 @@ async def periodic_cache_worker():
         await refresh_cache_once()
 
 
+
+ABANDONED_ORDER_DELAY_HOURS = int(os.getenv("ABANDONED_ORDER_DELAY_HOURS", "12"))
+ABANDONED_ORDER_CHECK_SECONDS = int(os.getenv("ABANDONED_ORDER_CHECK_SECONDS", "900"))
+ABANDONED_ORDER_LOOKBACK_DAYS = int(os.getenv("ABANDONED_ORDER_LOOKBACK_DAYS", "7"))
+SALES_PHONE_DISPLAY = os.getenv("SALES_PHONE_DISPLAY", "03701 863553")
+SALES_PHONE_TEL = os.getenv("SALES_PHONE_TEL", "+443701863553")
+
+
+def build_abandoned_order_email(
+    *,
+    first_name: str,
+    vehicle_name: str,
+    order_number: str,
+    monthly_price: float = 0.0,
+    vat_status: str = "inc VAT",
+    term: int | None = None,
+    mileage: int | None = None,
+    initial_months: int | None = None,
+) -> tuple[str, str, str]:
+    """Returns (subject, html_body, text_body) styled to match the Leasio website."""
+    base_url = FRONTEND_URL.rstrip("/")
+    if not base_url.startswith(("http://", "https://")):
+        base_url = f"https://{base_url}"
+
+    logo_url = f"{base_url}/images/base_logo_transparent_background.png"
+    contact_url = f"{base_url}/contact-us.html?order={order_number}"
+
+    clean_first = (first_name or "").strip()
+    greeting_name = clean_first if clean_first and clean_first.lower() != "guest" else "there"
+    clean_vehicle = (vehicle_name or "your chosen vehicle").strip()
+
+    e_greeting = html_lib.escape(greeting_name)
+    e_vehicle = html_lib.escape(clean_vehicle)
+    e_order = html_lib.escape(order_number)
+    e_phone = html_lib.escape(SALES_PHONE_DISPLAY)
+    e_enquiries = html_lib.escape(ENQUIRIES_TO)
+
+    price_str = f"£{monthly_price:,.2f}/mo {vat_status}" if monthly_price and monthly_price > 0 else ""
+    spec_bits = []
+    if term:
+        spec_bits.append(f"{term} months")
+    if mileage:
+        spec_bits.append(f"{int(mileage):,} miles/yr")
+    if initial_months:
+        spec_bits.append(f"{initial_months} mo initial")
+    specs_line = " &middot; ".join(spec_bits)
+    specs_plain = " | ".join(spec_bits)
+
+    price_html = (
+        f'<p style="margin: 0 0 6px; font-family: \'DM Sans\', -apple-system, BlinkMacSystemFont, \'Segoe UI\', Arial, sans-serif; font-size: 20px; font-weight: 800; color: #00859b;">{html_lib.escape(price_str)}</p>'
+        if price_str
+        else ""
+    )
+    specs_html = (
+        f'<p style="margin: 0 0 6px; font-size: 13.5px; color: #5c5d56;">{specs_line}</p>'
+        if specs_line
+        else ""
+    )
+
+    subject = f"Still interested in the {clean_vehicle}? | Leasio"
+
+    html_body = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{html_lib.escape(subject)}</title>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@600;700;800&family=Source+Sans+3:wght@400;500;600;700&display=swap" rel="stylesheet" />
+</head>
+<body style="margin: 0; padding: 0; background-color: #f4f6f8; font-family: 'Source Sans 3', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; color: #363732;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #f4f6f8; padding: 32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width: 600px; background-color: #ffffff; border: 1.5px solid #cfd5df; border-radius: 20px; overflow: hidden;">
+          <!-- Header with Leasio Logo -->
+          <tr>
+            <td align="center" style="padding: 28px 32px 20px; border-bottom: 1px solid #e2e8f0; background-color: #ffffff;">
+              <a href="{base_url}/main.html" target="_blank" style="text-decoration: none;">
+                <img src="{logo_url}" alt="Leasio — Car Leasing Made Easy" width="145" style="display: block; height: auto; max-width: 145px; border: 0;" />
+              </a>
+            </td>
+          </tr>
+
+          <!-- Main Body -->
+          <tr>
+            <td style="padding: 32px 32px 28px;">
+              <h1 style="margin: 0 0 14px; font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 26px; font-weight: 800; line-height: 1.2; letter-spacing: -0.02em; color: #363732;">
+                Still thinking about the <span style="color: #00859b;">{e_vehicle}?</span>
+              </h1>
+
+              <p style="margin: 0 0 14px; font-size: 15.5px; line-height: 1.6; color: #363732;">
+                Hi {e_greeting},
+              </p>
+
+              <p style="margin: 0 0 20px; font-size: 15.5px; line-height: 1.6; color: #5c5d56;">
+                We noticed you started an order for the <strong style="color: #363732;">{e_vehicle}</strong>, but stopped before completing it. Can we schedule a quick call with a member of our sales team to answer any questions and help you find your perfect vehicle?
+              </p>
+
+              <!-- Order Summary Box -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom: 24px;">
+                <tr>
+                  <td style="padding: 16px 20px; background-color: #f0f9fa; border: 1px solid #d4edf1; border-radius: 14px;">
+                    <p style="margin: 0 0 4px; font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 16px; font-weight: 700; color: #363732;">
+                      {e_vehicle}
+                    </p>
+                    {price_html}
+                    {specs_html}
+                    <p style="margin: 0; font-size: 12.5px; font-weight: 600; color: #64748b;">
+                      Order Reference: {e_order}
+                    </p>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Primary & Secondary CTAs -->
+              <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin: 0 0 20px;">
+                <tr>
+                  <td style="padding-right: 10px; padding-bottom: 10px;">
+                    <a href="{contact_url}" target="_blank" style="display: inline-block; background-color: #00859b; color: #ffffff; font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 15px; font-weight: 700; text-decoration: none; padding: 13px 26px; border-radius: 999px; border: 2px solid #00859b;">
+                      Schedule a Call
+                    </a>
+                  </td>
+                  <td style="padding-bottom: 10px;">
+                    <a href="tel:{SALES_PHONE_TEL}" style="display: inline-block; background-color: #ffffff; color: #00859b; font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-size: 15px; font-weight: 700; text-decoration: none; padding: 13px 22px; border-radius: 999px; border: 2px solid #00859b;">
+                      Call {e_phone}
+                    </a>
+                  </td>
+                </tr>
+              </table>
+
+              <p style="margin: 0; font-size: 14px; line-height: 1.6; color: #5c5d56;">
+                Prefer email? Simply reply directly to this message with a time that suits you and our team will give you a ring.
+              </p>
+            </td>
+          </tr>
+
+          <!-- Footer -->
+          <tr>
+            <td style="padding: 20px 32px 24px; background-color: #363732; color: #cbd5e1; font-size: 12px; line-height: 1.55;">
+              <p style="margin: 0 0 6px; color: #ffffff; font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-weight: 700; font-size: 13px;">
+                Leasio &mdash; Car &amp; van leasing made easy
+              </p>
+              <p style="margin: 0;">
+                Leasio is a credit broker, not a lender. Subject to status and availability. Questions? Call us on {e_phone} or email
+                <a href="mailto:{e_enquiries}" style="color: #7fc1cc; text-decoration: underline;">{e_enquiries}</a>.
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"""
+
+    text_lines = [
+        f"Hi {greeting_name},",
+        "",
+        f"We noticed you started an order for the {clean_vehicle} (Ref: {order_number}), but stopped before completing it.",
+        "",
+        "Can we schedule a quick call with a member of our sales team to answer any questions and help you find your perfect vehicle?",
+        "",
+    ]
+    if price_str:
+        text_lines.append(f"Monthly Rental: {price_str}")
+    if specs_plain:
+        text_lines.append(f"Terms: {specs_plain}")
+    text_lines.extend([
+        "",
+        f"Schedule a call: {contact_url}",
+        f"Or call us directly on {SALES_PHONE_DISPLAY}, or simply reply to this email with a time that suits you.",
+        "",
+        "— The Leasio Team",
+    ])
+    text_body = "\n".join(text_lines)
+
+    return subject, html_body, text_body
+
+
+def process_abandoned_order_emails() -> dict:
+    """
+    Finds unpaid orders (Step 1 through Processing Fee, not Fee Paid) that have had no activity
+    for at least ABANDONED_ORDER_DELAY_HOURS (default 12h) and sends a single Leasio follow-up email.
+    """
+    if not EMAIL_API_KEY:
+        return {"sent": 0, "skipped": 0, "reason": "EMAIL_API_KEY not configured"}
+
+    conn = None
+    sent_count = 0
+    skipped_count = 0
+    errors = []
+
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        # Verify tracking columns exist before querying
+        cursor.execute(
+            """
+            SELECT COUNT(1)
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = 'dbo'
+              AND TABLE_NAME = 'Orders'
+              AND COLUMN_NAME IN ('LastActivityAt', 'AbandonedEmailSentAt')
+            """
+        )
+        col_count = int((cursor.fetchone() or [0])[0] or 0)
+        if col_count < 2:
+            conn.close()
+            return {
+                "sent": 0,
+                "skipped": 0,
+                "reason": "Missing LastActivityAt/AbandonedEmailSentAt columns on dbo.Orders",
+            }
+
+        # Fetch candidate unpaid orders inactive for >= 12 hours (within lookback window)
+        cursor.execute(
+            """
+            SELECT
+                OrderID,
+                OrderNumber,
+                VehicleName,
+                FirstName,
+                EmailEncrypted,
+                MonthlyPriceGBP,
+                VatStatus,
+                LeaseTerm,
+                AnnualMileage,
+                InitialMonths,
+                CurrentStep
+            FROM dbo.Orders
+            WHERE LOWER(LTRIM(RTRIM(ISNULL(PaymentStatus, 'pending_payment')))) <> 'paid'
+              AND ISNULL(CurrentStep, 2) >= 2
+              AND AbandonedEmailSentAt IS NULL
+              AND LastActivityAt <= DATEADD(hour, -%s, SYSDATETIME())
+              AND LastActivityAt >= DATEADD(day, -%s, SYSDATETIME())
+            ORDER BY OrderID ASC
+            """,
+            (ABANDONED_ORDER_DELAY_HOURS, ABANDONED_ORDER_LOOKBACK_DAYS),
+        )
+        candidates = cursor.fetchall() or []
+
+        if not candidates:
+            conn.close()
+            return {"sent": 0, "skipped": 0}
+
+        # Build a set of emails that already have a paid order within the lookback window
+        cursor.execute(
+            """
+            SELECT EmailEncrypted
+            FROM dbo.Orders
+            WHERE LOWER(LTRIM(RTRIM(ISNULL(PaymentStatus, '')))) = 'paid'
+              AND PaidAt >= DATEADD(day, -%s, SYSDATETIME())
+            """,
+            (ABANDONED_ORDER_LOOKBACK_DAYS,),
+        )
+        recently_paid_emails = {
+            normalize_email(decrypt_pii(r[0]))
+            for r in (cursor.fetchall() or [])
+            if r and r[0]
+        }
+
+        emailed_this_run = set()
+
+        for row in candidates:
+            (
+                order_id,
+                order_number,
+                vehicle_name,
+                first_name,
+                email_enc,
+                monthly_price,
+                vat_status,
+                lease_term,
+                annual_mileage,
+                initial_months,
+                current_step,
+            ) = row
+
+            recipient_email = normalize_email(decrypt_pii(email_enc))
+            if not recipient_email or "@" not in recipient_email:
+                skipped_count += 1
+                continue
+
+            # Skip if customer already completed payment on another recent order or was just emailed
+            if recipient_email in recently_paid_emails or recipient_email in emailed_this_run:
+                cursor.execute(
+                    "UPDATE dbo.Orders SET AbandonedEmailSentAt = SYSDATETIME() WHERE OrderID = %s",
+                    (order_id,),
+                )
+                conn.commit()
+                skipped_count += 1
+                continue
+
+            subject, html_body, text_body = build_abandoned_order_email(
+                first_name=first_name or "",
+                vehicle_name=vehicle_name or "your chosen vehicle",
+                order_number=(order_number or "").strip(),
+                monthly_price=float(monthly_price or 0),
+                vat_status=(vat_status or "inc VAT").strip(),
+                term=lease_term,
+                mileage=annual_mileage,
+                initial_months=initial_months,
+            )
+
+            try:
+                send_email(
+                    to=recipient_email,
+                    subject=subject,
+                    html=html_body,
+                    reply_to=ENQUIRIES_TO,
+                    text=text_body,
+                )
+                cursor.execute(
+                    "UPDATE dbo.Orders SET AbandonedEmailSentAt = SYSDATETIME() WHERE OrderID = %s",
+                    (order_id,),
+                )
+                conn.commit()
+                emailed_this_run.add(recipient_email)
+                sent_count += 1
+                print(f"Sent 12h abandoned-order email for {order_number} (step {current_step}) to {recipient_email}")
+            except Exception as mail_err:
+                errors.append(f"{order_number}: {mail_err}")
+                print(f"Failed abandoned-order email for {order_number}: {mail_err}")
+
+        conn.close()
+        conn = None
+        return {"sent": sent_count, "skipped": skipped_count, "errors": errors}
+    except Exception as exc:
+        if conn:
+            conn.close()
+        print(f"Abandoned order email worker error: {exc}")
+        return {"sent": sent_count, "skipped": skipped_count, "error": str(exc)}
+
+
+async def periodic_abandoned_order_worker():
+    await asyncio.sleep(30)  # Let startup finish first
+    while True:
+        try:
+            await asyncio.to_thread(process_abandoned_order_emails)
+        except Exception as e:
+            print(f"Abandoned order periodic task error: {e}")
+        await asyncio.sleep(ABANDONED_ORDER_CHECK_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     warm_task = asyncio.create_task(refresh_cache_once())
     periodic_task = asyncio.create_task(periodic_cache_worker())
+    abandoned_task = asyncio.create_task(periodic_abandoned_order_worker())
     try:
         yield
     finally:
         warm_task.cancel()
         periodic_task.cancel()
+        abandoned_task.cancel()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -1977,7 +2325,7 @@ def create_checkout_session(data: CheckoutRequest):
                 s_conn = get_db_connection()
                 s_cur = s_conn.cursor()
                 s_cur.execute(
-                    "UPDATE dbo.Orders SET StripeSessionId = %s WHERE OrderNumber = %s",
+                    "UPDATE dbo.Orders SET StripeSessionId = %s, LastActivityAt = SYSDATETIME() WHERE OrderNumber = %s",
                     (session.id, resolved_order_number),
                 )
                 s_conn.commit()
@@ -2143,7 +2491,8 @@ def update_order_step(req: OrderStepUpdateRequest):
         cursor.execute(
             """
             UPDATE dbo.Orders
-            SET CurrentStep = %s
+            SET CurrentStep = %s,
+                LastActivityAt = SYSDATETIME()
             WHERE OrderID = %s
             """,
             (final_step, row[0]),
@@ -4550,3 +4899,7 @@ def build_finance_provider_payload(cursor, customer_email: str, order_number: st
             "billing_postcode": decrypt_pii(row[26]),
         },
     }
+
+@app.post("/api/admin/send-abandoned-order-emails")
+def trigger_abandoned_order_emails(_: None = Depends(require_admin)):
+    return process_abandoned_order_emails()
