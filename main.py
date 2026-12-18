@@ -526,9 +526,13 @@ def build_abandoned_order_email(
               <p style="margin: 0 0 6px; color: #ffffff; font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; font-weight: 700; font-size: 13px;">
                 Leasio &mdash; Car &amp; van leasing made easy
               </p>
-              <p style="margin: 0;">
+              <p style="margin: 0 0 8px;">
                 Leasio is a credit broker, not a lender. Subject to status and availability. Questions? Call us on {e_phone} or email
                 <a href="mailto:{e_enquiries}" style="color: #7fc1cc; text-decoration: underline;">{e_enquiries}</a>.
+              </p>
+              <p style="margin: 0; color: #94a3b8; font-size: 11.5px;">
+                You received this email because you opted in to marketing communications from Leasio. To opt out at any time, simply reply with &ldquo;Unsubscribe&rdquo; or email
+                <a href="mailto:{e_enquiries}?subject=Unsubscribe" style="color: #7fc1cc; text-decoration: underline;">{e_enquiries}</a>.
               </p>
             </td>
           </tr>
@@ -557,6 +561,8 @@ def build_abandoned_order_email(
         f"Or call us directly on {SALES_PHONE_DISPLAY}, or simply reply to this email with a time that suits you.",
         "",
         "— The Leasio Team",
+        "",
+        f"You received this email because you opted in to marketing communications from Leasio. To opt out, reply 'Unsubscribe' or email {ENQUIRIES_TO}.",
     ])
     text_body = "\n".join(text_lines)
 
@@ -599,28 +605,30 @@ def process_abandoned_order_emails() -> dict:
                 "reason": "Missing LastActivityAt/AbandonedEmailSentAt columns on dbo.Orders",
             }
 
-        # Fetch candidate unpaid orders inactive for >= 12 hours (within lookback window)
+        # Fetch candidate unpaid orders inactive for >= 12 hours ONLY where the customer opted in to marketing
         cursor.execute(
             """
             SELECT
-                OrderID,
-                OrderNumber,
-                VehicleName,
-                FirstName,
-                EmailEncrypted,
-                MonthlyPriceGBP,
-                VatStatus,
-                LeaseTerm,
-                AnnualMileage,
-                InitialMonths,
-                CurrentStep
-            FROM dbo.Orders
-            WHERE LOWER(LTRIM(RTRIM(ISNULL(PaymentStatus, 'pending_payment')))) <> 'paid'
-              AND ISNULL(CurrentStep, 2) >= 2
-              AND AbandonedEmailSentAt IS NULL
-              AND LastActivityAt <= DATEADD(hour, -%s, SYSDATETIME())
-              AND LastActivityAt >= DATEADD(day, -%s, SYSDATETIME())
-            ORDER BY OrderID ASC
+                o.OrderID,
+                o.OrderNumber,
+                o.VehicleName,
+                o.FirstName,
+                o.EmailEncrypted,
+                o.MonthlyPriceGBP,
+                o.VatStatus,
+                o.LeaseTerm,
+                o.AnnualMileage,
+                o.InitialMonths,
+                o.CurrentStep
+            FROM dbo.Orders o
+            INNER JOIN dbo.Customers c ON o.CustomerID = c.CustomerID
+            WHERE LOWER(LTRIM(RTRIM(ISNULL(o.PaymentStatus, 'pending_payment')))) <> 'paid'
+              AND ISNULL(o.CurrentStep, 2) >= 2
+              AND ISNULL(c.Marketing, 0) = 1
+              AND o.AbandonedEmailSentAt IS NULL
+              AND o.LastActivityAt <= DATEADD(hour, -%s, SYSDATETIME())
+              AND o.LastActivityAt >= DATEADD(day, -%s, SYSDATETIME())
+            ORDER BY o.OrderID ASC
             """,
             (ABANDONED_ORDER_DELAY_HOURS, ABANDONED_ORDER_LOOKBACK_DAYS),
         )
