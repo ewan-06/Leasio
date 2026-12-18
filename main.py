@@ -1510,9 +1510,59 @@ def update_account_details(req: UpdateAccountRequest, current_user: dict = Depen
         raise HTTPException(status_code=500, detail="Could not update account details.")
 
 HUBSPOT_DEAL_PIPELINE_ID = os.getenv("HUBSPOT_DEAL_PIPELINE_ID", "default").strip()
-HUBSPOT_DEAL_STAGE_PENDING = os.getenv("HUBSPOT_DEAL_STAGE_PENDING", "").strip()
+HUBSPOT_DEAL_STAGE_PERSONAL_INFO = (
+    os.getenv("HUBSPOT_DEAL_STAGE_PERSONAL_INFO", "appointmentscheduled").strip() or "appointmentscheduled"
+)
+HUBSPOT_DEAL_STAGE_EMPLOYMENT_INFO = (
+    os.getenv("HUBSPOT_DEAL_STAGE_EMPLOYMENT_INFO", "presentationscheduled").strip() or "presentationscheduled"
+)
+HUBSPOT_DEAL_STAGE_BANK_DETAILS = (
+    os.getenv("HUBSPOT_DEAL_STAGE_BANK_DETAILS", "decisionmakerboughtin").strip() or "decisionmakerboughtin"
+)
+HUBSPOT_DEAL_STAGE_PROCESSING_FEE = (
+    os.getenv("HUBSPOT_DEAL_STAGE_PROCESSING_FEE", "6675071212").strip() or "6675071212"
+)
+HUBSPOT_DEAL_STAGE_PENDING = (
+    os.getenv("HUBSPOT_DEAL_STAGE_PENDING", HUBSPOT_DEAL_STAGE_PROCESSING_FEE).strip()
+    or HUBSPOT_DEAL_STAGE_PROCESSING_FEE
+)
 HUBSPOT_DEAL_STAGE_PAID = os.getenv("HUBSPOT_DEAL_STAGE_PAID", "").strip()
 INCLUDE_RAW_BANK_IN_HUBSPOT = os.getenv("INCLUDE_RAW_BANK_IN_HUBSPOT", "false").strip().lower() == "true"
+
+# Maps order.html `current_step` to the HubSpot Deal stage just completed:
+#   Step 1 submitted (current_step=2) -> Personal Information
+#   Step 2 submitted (current_step=3) -> Employment Information
+#   Step 3 submitted (current_step=4) -> Bank Details
+#   Stripe Checkout clicked           -> Processing Fee (6675071212)
+#   Stripe Webhook (paid)             -> Fee Paid (HUBSPOT_DEAL_STAGE_PAID)
+STEP_TO_HUBSPOT_STAGE = {
+    1: HUBSPOT_DEAL_STAGE_PERSONAL_INFO,
+    2: HUBSPOT_DEAL_STAGE_PERSONAL_INFO,
+    3: HUBSPOT_DEAL_STAGE_EMPLOYMENT_INFO,
+    4: HUBSPOT_DEAL_STAGE_BANK_DETAILS,
+}
+
+
+def update_hubspot_deal_stage(order_number: str, dealstage_id: str) -> bool:
+    """Finds an existing HubSpot deal by order_number and updates its dealstage."""
+    if not HUBSPOT_ACCESS_TOKEN or not order_number or not dealstage_id:
+        return False
+
+    deal_id = _find_hubspot_deal_id(order_number.strip())
+    if not deal_id:
+        print(f"HubSpot dealstage update skipped: no deal found for {order_number}")
+        return False
+
+    resp = requests.patch(
+        f"https://api.hubapi.com/crm/v3/objects/deals/{deal_id}",
+        headers={**_hs_headers(), "Content-Type": "application/json"},
+        json={"properties": {"dealstage": dealstage_id}},
+        timeout=15,
+    )
+    if not resp.ok:
+        print(f"HubSpot dealstage update failed ({resp.status_code}): {resp.text}")
+        return False
+    return True
 
 
 def upsert_hubspot_contact(email_norm: str, properties: dict) -> str | None:
@@ -1720,7 +1770,15 @@ def sync_order_to_hubspot(payload: dict) -> dict:
 
     # 2. Upsert Deal associated with the Contact
     is_paid = payment_status == "paid"
-    stage_id = HUBSPOT_DEAL_STAGE_PAID if is_paid else HUBSPOT_DEAL_STAGE_PENDING
+    if is_paid:
+        stage_id = HUBSPOT_DEAL_STAGE_PAID
+    elif payload.get("dealstage"):
+        stage_id = str(payload["dealstage"]).strip()
+    elif payload.get("use_saved_details"):
+        stage_id = HUBSPOT_DEAL_STAGE_PROCESSING_FEE
+    else:
+        step_val = int(payload.get("current_step") or 2)
+        stage_id = STEP_TO_HUBSPOT_STAGE.get(step_val, HUBSPOT_DEAL_STAGE_PERSONAL_INFO)
     vehicle_name = payload.get("vehicle_name") or "Selected Vehicle"
 
     deal_props = {
@@ -1929,6 +1987,12 @@ def create_checkout_session(data: CheckoutRequest):
                 if s_conn:
                     s_conn.close()
 
+        if resolved_order_number:
+            try:
+                update_hubspot_deal_stage(resolved_order_number, HUBSPOT_DEAL_STAGE_PROCESSING_FEE)
+            except Exception as hs_exc:
+                print(f"HubSpot Processing Fee stage update warning ({resolved_order_number}): {hs_exc}")
+
         return {"checkout_url": session.url}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
@@ -2087,6 +2151,14 @@ def update_order_step(req: OrderStepUpdateRequest):
         conn.commit()
         conn.close()
         conn = None
+
+        next_stage = STEP_TO_HUBSPOT_STAGE.get(final_step)
+        if next_stage:
+            try:
+                update_hubspot_deal_stage(order_num, next_stage)
+            except Exception as hs_err:
+                print(f"HubSpot step stage update warning ({order_num}, step {final_step}): {hs_err}")
+
         return {"success": True, "order_number": order_num, "current_step": final_step}
     except HTTPException:
         raise
@@ -2621,7 +2693,7 @@ def delete_document(req: DeleteDocumentRequest, current_user: dict = Depends(req
         raise HTTPException(status_code=500, detail=str(e))
 
 HUBSPOT_ACCESS_TOKEN = os.getenv("HUBSPOT_ACCESS_TOKEN", "").strip()
-HUBSPOT_DEAL_ORDER_PROPERTY = os.getenv("HUBSPOT_DEAL_ORDER_PROPERTY", "").strip()
+HUBSPOT_DEAL_ORDER_PROPERTY = os.getenv("HUBSPOT_DEAL_ORDER_PROPERTY", "order_number").strip() or "order_number"
 
 
 def _hs_headers() -> dict:
@@ -4366,6 +4438,8 @@ def create_order(req: OrderCreateRequest):
                 "last_name": order_last_name,
                 "email": email_clean,
                 "payment_status": "pending_payment",
+                "current_step": order_step,
+                "use_saved_details": bool(req.use_saved_details),
             })
         except Exception as hs_err:
             print(f"HubSpot initial order sync warning ({row[1]}): {hs_err}")
